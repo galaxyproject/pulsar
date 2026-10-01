@@ -25,6 +25,7 @@ from pulsar.client.util import (
     DEFAULT_OUTPUT_COLLECTION_RETRIES,
     retry_missing_source,
 )
+from pulsar.managers.staging.output_targets import upload_outputs
 from pulsar.managers.util.retry import RetryActionExecutor
 from .failure import (
     output_staging_failure,
@@ -72,6 +73,16 @@ def __collect_outputs(
     was_cancelled,
     output_collection_retries: int,
 ) -> None:
+    failures: List[Tuple[Optional[str], BaseException]] = []
+    output_targets_url = staging_config.get("output_targets_url")
+    if output_targets_url:
+        try:
+            upload_outputs(
+                job_directory.object_store_staging_directory(), output_targets_url, action_executor, was_cancelled
+            )
+        except Exception as e:
+            log.exception("Failed to upload outputs to the targets Galaxy issued")
+            failures.append((None, e))
     if "action_mapper" in staging_config:
         file_action_mapper = action_mapper.FileActionMapper(
             config=staging_config["action_mapper"]
@@ -93,11 +104,12 @@ def __collect_outputs(
         )
         if collection_failure_exceptions:
             log.warning("Failures collecting results %s" % collection_failure_exceptions)
-            failures = [
+            failures.extend(
                 (output_collector.failed_output_name(exc), exc)
                 for exc in collection_failure_exceptions
-            ]
-            raise output_staging_failure(failures) from collection_failure_exceptions[0]
+            )
+    if failures:
+        raise output_staging_failure(failures) from failures[0][1]
 
 
 def __stage_out_transfer_metrics(
