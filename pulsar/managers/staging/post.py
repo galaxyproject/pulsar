@@ -74,15 +74,6 @@ def __collect_outputs(
     output_collection_retries: int,
 ) -> None:
     failures: List[Tuple[Optional[str], BaseException]] = []
-    output_targets_url = staging_config.get("output_targets_url")
-    if output_targets_url:
-        try:
-            upload_outputs(
-                job_directory.object_store_staging_directory(), output_targets_url, action_executor, was_cancelled
-            )
-        except Exception as e:
-            log.exception("Failed to upload outputs to the targets Galaxy issued")
-            failures.append((None, e))
     if "action_mapper" in staging_config:
         file_action_mapper = action_mapper.FileActionMapper(
             config=staging_config["action_mapper"]
@@ -92,6 +83,19 @@ def __collect_outputs(
         )
         pulsar_outputs = __pulsar_outputs(job_directory)
         with record_transfer(job_directory, POSTPROCESS) as metrics:
+            output_targets_url = staging_config.get("output_targets_url")
+            if output_targets_url:
+                try:
+                    upload_outputs(
+                        job_directory.object_store_staging_directory(),
+                        output_targets_url,
+                        action_executor,
+                        was_cancelled,
+                        metrics,
+                    )
+                except Exception as e:
+                    log.exception("Failed to upload outputs to the targets Galaxy issued")
+                    failures.append((None, e))
             output_collector = PulsarServerOutputCollector(
                 job_directory, action_executor, was_cancelled, metrics, output_collection_retries
             )
