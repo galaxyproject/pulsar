@@ -7,6 +7,7 @@ fake cvmfsexec launcher.
 """
 import os
 import shutil
+import subprocess
 import tempfile
 
 from pulsar.managers.unqueued import Manager
@@ -24,17 +25,15 @@ NAMESPACE_CONFIG = {
     "path": "/opt/cvmfsexec",
     "repositories": ["data.galaxyproject.org", "singularity.galaxyproject.org"],
 }
-# Stands in for a self-extracting cvmfsexec: ``-v`` extracts the ``.cvmfsexec``
-# tree next to the launcher, and a run records which launcher it was before
-# running the command after ``--`` (the repositories are ignored).
+# Stands in for a self-extracting cvmfsexec: every invocation extracts the
+# ``.cvmfsexec`` tree next to the launcher, ``-v`` then exits, and a run records
+# which launcher it was before running the command after ``--`` (the
+# repositories are ignored).
 FAKE_CVMFSEXEC = """#!/bin/bash
 here="$(cd "$(dirname "$0")" && pwd -P)"
 base="$here/.cvmfsexec"
-if [ "$1" = "-v" ]; then
-    mkdir -p "$base"
-    exit 0
-fi
-[ -d "$base" ] || { echo "cvmfsexec: $base was not bootstrapped" >&2; exit 1; }
+mkdir -p "$base"
+[ "$1" = "-v" ] && exit 0
 echo "$here/$(basename "$0")" > "$base/launched_as"
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
 shift
@@ -82,7 +81,9 @@ class CvmfsExecManagerTest(BaseManagerTestCase):
         assert f"{job_dir}/.cvmfsexec/umountrepo -a" in contents
         assert "trap _galaxy_on_exit EXIT" in contents
         # Mounts abort the job with a diagnostic on failure.
-        assert "|| { echo 'cvmfsexec: failed to mount data.galaxyproject.org' >&2; exit 1; }" in contents
+        assert (
+            f"|| {{ echo 'cvmfsexec: failed to mount data.galaxyproject.org' >&2; echo 1 > {job_dir}/return_code; exit 1; }}"
+        ) in contents
         # The container image path is NOT rewritten here - in mountrepo mode that
         # is a Galaxy file_actions rewrite rule. The command passes through as-is.
         assert SINGULARITY_COMMAND in contents
@@ -140,6 +141,44 @@ class CvmfsExecManagerTest(BaseManagerTestCase):
             assert os.listdir(shared_dir) == ["cvmfsexec"]
         finally:
             shutil.rmtree(shared_dir)
+
+    def test_failed_preamble_writes_return_code(self):
+        # Queued managers take the return code from the file the job command
+        # writes; a preamble failure exits before the command, so the preamble
+        # must write it.
+        manager = Manager("_default_", self.app, cvmfsexec=dict(NAMESPACE_CONFIG, path="/nonexistent/cvmfsexec"))
+        job_id = manager.setup_job("303", "tool1", "1.0.0")
+        try:
+            script_path = manager._setup_job_file(job_id, "echo ran")
+            result = subprocess.run(["/bin/bash", script_path], capture_output=True, text=True)
+            assert result.returncode == 1
+            assert "cvmfsexec: failed to install launcher" in result.stderr
+            assert "ran" not in result.stdout
+            assert manager.return_code(job_id) == 1
+        finally:
+            manager.clean(job_id)
+
+    def test_unpacked_launcher_is_rejected(self):
+        # ``path`` pointing at the cvmfsexec script of an unpacked distribution
+        # copies only the script, which does not extract anything.
+        launcher_dir = tempfile.mkdtemp()
+        try:
+            launcher = os.path.join(launcher_dir, "cvmfsexec")
+            with open(launcher, "w") as fh:
+                fh.write("#!/bin/bash\nexit 0\n")
+            os.chmod(launcher, 0o755)
+            manager = Manager("_default_", self.app, cvmfsexec=dict(NAMESPACE_CONFIG, path=launcher))
+            job_id = manager.setup_job("304", "tool1", "1.0.0")
+            try:
+                script_path = manager._setup_job_file(job_id, "echo ran")
+                result = subprocess.run(["/bin/bash", script_path], capture_output=True, text=True)
+                assert result.returncode == 1
+                assert "path is not a self-extracting distribution" in result.stderr
+                assert manager.return_code(job_id) == 1
+            finally:
+                manager.clean(job_id)
+        finally:
+            shutil.rmtree(launcher_dir)
 
     def test_setup_params_override_takes_precedence(self):
         override = {

@@ -255,7 +255,9 @@ class DirectoryBaseManager(BaseManager):
             # __PULSAR_JOB_DIRECTORY__), and for namespace mode the launcher install
             # and the exports that let the wrapped command see the job script's
             # shell state. Both modes install the launcher into the job directory.
-            script_env["cvmfsexec_setup"] = "\n".join(cvmfsexec.setup_commands(cvmfsexec_config, job_directory))
+            script_env["cvmfsexec_setup"] = "\n".join(
+                cvmfsexec.setup_commands(cvmfsexec_config, job_directory, self._return_code_path(job_id))
+            )
             # Collect cleanup into the job script's single EXIT handler; cvmfsexec
             # adds its unmount when running in mountrepo mode.
             exit_handlers = ExitHandlers()
