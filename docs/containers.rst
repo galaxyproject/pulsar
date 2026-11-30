@@ -68,7 +68,11 @@ per-user access to CVMFS repositories. Pulsar can utilize it for each job via a
            - singularity.galaxyproject.org
 
 ``path`` is the cvmfsexec self-contained distribution, and ``repositories``
-lists the CVMFS repositories to mount for the job. Two modes are supported:
+lists the CVMFS repositories to mount for the job. In both modes Pulsar copies
+``path`` into each job directory and runs that copy, which extracts its
+``.cvmfsexec`` tree (mount root, sockets and cache) there, so ``path`` must be
+the self-extracting distribution built with ``makedist -o``, not the
+``cvmfsexec`` script of an unpacked one. Two modes are supported:
 
 ``namespace``
     cvmfsexec mounts the repositories into a mount namespace so they are
@@ -121,9 +125,13 @@ build the distribution on your Pulsar server for you. For a complete production
 example, see how usegalaxy.org `configures and deploys cvmfsexec
 <https://github.com/galaxyproject/infrastructure-playbook/blob/4666707a5cfd7587ed5e9ec8f3c7a6b43933b0cb/group_vars/hpc_pulsar_servers/vars.yaml#L188>`_.
 
-In HPC scenarios with a shared scratch filesystem, configuring a CVMFS `alien
-cache <https://cvmfs.readthedocs.io/en/stable/cpt-configure.html#alien-cache>`_
-can be beneficial.
+Because each job runs its own extracted copy, by default each job also starts
+with an empty CVMFS cache inside its job directory, and downloads the container
+images and reference data it uses again. To keep a warm cache shared between
+jobs, configure a CVMFS `alien cache
+<https://cvmfs.readthedocs.io/en/stable/cpt-configure.html#alien-cache>`_ on a
+shared scratch filesystem, or set ``CVMFS_CACHE_BASE`` in
+``dist/etc/cvmfs/default.local`` to a node-local directory.
 
 The ``cvmfsexec`` option can also be set (or overridden) per Galaxy job
 destination via a ``cvmfsexec`` param with the same structure.
