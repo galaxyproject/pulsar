@@ -92,31 +92,33 @@ def test_setup_commands_quotes_shell_metacharacters():
     assert mount.startswith("/jobs/7/.cvmfsexec/mountrepo '$(touch pwned)'")
 
 
-def test_setup_commands_namespace_exports_env():
+def test_setup_commands_namespace_installs_launcher_and_exports_env():
     config = cvmfsexec.parse({
         "mode": "namespace",
         "path": "/opt/cvmfsexec",
         "repositories": ["data.galaxyproject.org"],
     })
-    # Namespace mode wraps the command in a fresh `bash -c`; the preamble exports
-    # the shell state (tmp dirs, Galaxy env, and the setup function) that would
-    # otherwise not cross the boundary.
+    # Namespace mode runs the job's own launcher copy, like mountrepo mode, then
+    # exports the shell state (tmp dirs, Galaxy env, and the setup function) that
+    # would otherwise not cross the `bash -c` boundary of the wrap.
     assert cvmfsexec.setup_commands(config, "/jobs/7") == [
+        "cp /opt/cvmfsexec /jobs/7/cvmfsexec || { echo 'cvmfsexec: failed to install launcher' >&2; exit 1; }",
+        "/jobs/7/cvmfsexec -v >/dev/null || { echo 'cvmfsexec: failed to bootstrap dist tree' >&2; exit 1; }",
         "export TMP TEMP TMPDIR",
         "export GALAXY_VIRTUAL_ENV _GALAXY_VIRTUAL_ENV GALAXY_LIB GALAXY_PYTHON",
         "export -f _galaxy_setup_environment",
     ]
 
 
-def test_wrap_command_namespace():
+def test_wrap_command_namespace_uses_job_launcher():
     config = cvmfsexec.parse({
         "mode": "namespace",
         "path": "/opt/cvmfsexec",
         "repositories": ["data.galaxyproject.org", "singularity.galaxyproject.org"],
     })
-    wrapped = cvmfsexec.wrap_command(config, "run_tool --flag")
+    wrapped = cvmfsexec.wrap_command(config, "run_tool --flag", "/jobs/7")
     assert wrapped == (
-        "/opt/cvmfsexec data.galaxyproject.org singularity.galaxyproject.org "
+        "/jobs/7/cvmfsexec data.galaxyproject.org singularity.galaxyproject.org "
         "-- /bin/bash -c 'run_tool --flag'"
     )
 
@@ -126,4 +128,4 @@ def test_wrap_command_mountrepo_is_noop():
         "path": "/opt/cvmfsexec",
         "repositories": ["singularity.galaxyproject.org"],
     })
-    assert cvmfsexec.wrap_command(config, "run_tool") == "run_tool"
+    assert cvmfsexec.wrap_command(config, "run_tool", "/jobs/7") == "run_tool"

@@ -1,11 +1,19 @@
 """Manager-level tests for cvmfsexec integration.
 
-Exercises job-script generation (``_setup_job_file``) directly rather than
-launching jobs, so the assertions are deterministic and do not depend on the
-execution environment.
+Mostly exercises job-script generation (``_setup_job_file``) directly rather
+than launching jobs, so the assertions are deterministic and do not depend on
+the execution environment. The namespace isolation test runs jobs against a
+fake cvmfsexec launcher.
 """
+import os
+import shutil
+import tempfile
+
 from pulsar.managers.unqueued import Manager
-from .test_utils import BaseManagerTestCase
+from .test_utils import (
+    BaseManagerTestCase,
+    wait_for,
+)
 
 MOUNTREPO_CONFIG = {
     "path": "/opt/cvmfsexec",
@@ -16,6 +24,22 @@ NAMESPACE_CONFIG = {
     "path": "/opt/cvmfsexec",
     "repositories": ["data.galaxyproject.org", "singularity.galaxyproject.org"],
 }
+# Stands in for a self-extracting cvmfsexec: ``-v`` extracts the ``.cvmfsexec``
+# tree next to the launcher, and a run records which launcher it was before
+# running the command after ``--`` (the repositories are ignored).
+FAKE_CVMFSEXEC = """#!/bin/bash
+here="$(cd "$(dirname "$0")" && pwd -P)"
+base="$here/.cvmfsexec"
+if [ "$1" = "-v" ]; then
+    mkdir -p "$base"
+    exit 0
+fi
+[ -d "$base" ] || { echo "cvmfsexec: $base was not bootstrapped" >&2; exit 1; }
+echo "$here/$(basename "$0")" > "$base/launched_as"
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+"""
 SINGULARITY_COMMAND = (
     "singularity exec /cvmfs/singularity.galaxyproject.org/all/img "
     "tool --ref /cvmfs/data.galaxyproject.org/genome.fa"
@@ -67,16 +91,55 @@ class CvmfsExecManagerTest(BaseManagerTestCase):
         assert contents.index("cp /opt/cvmfsexec") < contents.index("\ncd ")
 
     def test_namespace_exports_and_wraps(self):
-        contents, _ = self._script_for(SINGULARITY_COMMAND, manager_kwds={"cvmfsexec": NAMESPACE_CONFIG})
+        contents, job_dir = self._script_for(SINGULARITY_COMMAND, manager_kwds={"cvmfsexec": NAMESPACE_CONFIG})
         # Namespace preamble exports the shell state the wrap would otherwise drop.
         assert "export TMP TEMP TMPDIR" in contents
         assert "export -f _galaxy_setup_environment" in contents
-        # The whole job command is wrapped to run under cvmfsexec.
+        # The launcher is copied into the job directory and bootstrapped there.
+        assert f"cp /opt/cvmfsexec {job_dir}/cvmfsexec" in contents
+        assert f"{job_dir}/cvmfsexec -v >/dev/null" in contents
+        # The whole job command is wrapped to run under the job's own launcher.
         assert (
-            "/opt/cvmfsexec data.galaxyproject.org singularity.galaxyproject.org -- /bin/bash -c '"
+            f"{job_dir}/cvmfsexec data.galaxyproject.org singularity.galaxyproject.org -- /bin/bash -c '"
         ) in contents
+        assert "/opt/cvmfsexec data.galaxyproject.org" not in contents
+        assert contents.index(f"cp /opt/cvmfsexec {job_dir}/cvmfsexec") < contents.index("-- /bin/bash -c")
         # No bind-mount preamble in namespace mode.
         assert "mountrepo" not in contents
+
+    def test_namespace_jobs_do_not_share_cvmfsexec_state(self):
+        # cvmfsexec keeps its state next to the launcher (.cvmfsexec/mnt is removed
+        # and rebuilt at every start), so concurrent jobs must not share one.
+        shared_dir = tempfile.mkdtemp()
+        try:
+            launcher = os.path.join(shared_dir, "cvmfsexec")
+            with open(launcher, "w") as fh:
+                fh.write(FAKE_CVMFSEXEC)
+            os.chmod(launcher, 0o755)
+            config = dict(NAMESPACE_CONFIG, path=launcher)
+            manager = Manager("_default_", self.app, cvmfsexec=config)
+            launched = []
+            for galaxy_id in ("301", "302"):
+                job_id = manager.setup_job(galaxy_id, "tool1", "1.0.0")
+                manager.launch(job_id, "echo ran > ../metadata/tool_stdout")
+                launched.append(job_id)
+            for job_id in launched:
+                wait_for(
+                    lambda job_id=job_id: manager.get_status(job_id),
+                    "the job to complete",
+                    until=lambda status: status in ["complete", "failed", "cancelled"],
+                    timeout=30,
+                )
+                job_dir = manager.job_directory(job_id).job_directory
+                assert manager.return_code(job_id) == 0, manager.job_stderr_contents(job_id)
+                assert manager.stdout_contents(job_id) == b"ran\n"
+                with open(os.path.join(job_dir, ".cvmfsexec", "launched_as")) as fh:
+                    assert fh.read().strip() == os.path.join(os.path.realpath(job_dir), "cvmfsexec")
+                manager.clean(job_id)
+            # The configured launcher was only copied, never extracted or run in place.
+            assert os.listdir(shared_dir) == ["cvmfsexec"]
+        finally:
+            shutil.rmtree(shared_dir)
 
     def test_setup_params_override_takes_precedence(self):
         override = {

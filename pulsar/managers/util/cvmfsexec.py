@@ -117,6 +117,11 @@ NAMESPACE_EXPORT_COMMANDS = [
 ]
 
 
+def _launcher(job_directory: str) -> str:
+    """The job's own copy of the cvmfsexec launcher."""
+    return "%s/cvmfsexec" % job_directory
+
+
 def _guarded(command: str, message: str) -> str:
     """Abort the job script with ``message`` if ``command`` exits non-zero."""
     return "%s || { echo %s >&2; exit 1; }" % (command, shlex.quote(message))
@@ -134,9 +139,17 @@ def setup_commands(config: CvmfsExecConfig, job_directory: str) -> List[str]:
     :func:`add_exit_handlers`).
 
     For ``namespace`` mode the command is wrapped instead (see
-    :func:`wrap_command`); the preamble only exports the shell state that wrap
-    would otherwise drop across the ``/bin/bash -c`` boundary
+    :func:`wrap_command`). The preamble installs and bootstraps the per-job
+    launcher the same way, then exports the shell state that the wrap would
+    otherwise drop across the ``/bin/bash -c`` boundary
     (:data:`NAMESPACE_EXPORT_COMMANDS`).
+
+    Both modes run a per-job copy of the launcher, never the configured
+    ``path`` itself. cvmfsexec keeps its state next to the launcher, in
+    ``.cvmfsexec``: the namespace mount root (``mnt``, removed and rebuilt at
+    every start), the cvmfs sockets and the cache workspace. A launcher shared
+    by concurrent jobs, especially on a shared filesystem, lets one job's start
+    remove the root that running jobs have pivoted into.
 
     ``job_directory`` is the absolute job directory (Pulsar knows it at
     job-script generation time), used directly instead of a ``$CVMFSEXEC_DIR``
@@ -150,16 +163,16 @@ def setup_commands(config: CvmfsExecConfig, job_directory: str) -> List[str]:
      "/jobs/7/.cvmfsexec/mountrepo singularity.galaxyproject.org || { echo 'cvmfsexec: failed to mount singularity.galaxyproject.org' >&2; exit 1; }"]
 
     >>> ns = parse({"mode": "namespace", "path": "/opt/cvmfsexec", "repositories": ["data.galaxyproject.org"]})
-    >>> setup_commands(ns, "/jobs/7")
-    ['export TMP TEMP TMPDIR', 'export GALAXY_VIRTUAL_ENV _GALAXY_VIRTUAL_ENV GALAXY_LIB GALAXY_PYTHON', 'export -f _galaxy_setup_environment']
+    >>> setup_commands(ns, "/jobs/7")  # doctest: +NORMALIZE_WHITESPACE
+    ["cp /opt/cvmfsexec /jobs/7/cvmfsexec || { echo 'cvmfsexec: failed to install launcher' >&2; exit 1; }",
+     "/jobs/7/cvmfsexec -v >/dev/null || { echo 'cvmfsexec: failed to bootstrap dist tree' >&2; exit 1; }",
+     'export TMP TEMP TMPDIR',
+     'export GALAXY_VIRTUAL_ENV _GALAXY_VIRTUAL_ENV GALAXY_LIB GALAXY_PYTHON',
+     'export -f _galaxy_setup_environment']
     """
-    if config.mode == MODE_NAMESPACE:
-        return list(NAMESPACE_EXPORT_COMMANDS)
-    if config.mode != MODE_MOUNTREPO:
+    if config.mode not in VALID_MODES:
         return []
-    launcher = "%s/cvmfsexec" % job_directory
-    dist = "%s/.cvmfsexec" % job_directory
-    mountrepo = "%s/mountrepo" % dist
+    launcher = _launcher(job_directory)
     commands = [
         _guarded(
             "cp %s %s" % (shlex.quote(config.path), shlex.quote(launcher)),
@@ -170,6 +183,9 @@ def setup_commands(config: CvmfsExecConfig, job_directory: str) -> List[str]:
             "cvmfsexec: failed to bootstrap dist tree",
         ),
     ]
+    if config.mode == MODE_NAMESPACE:
+        return commands + NAMESPACE_EXPORT_COMMANDS
+    mountrepo = "%s/.cvmfsexec/mountrepo" % job_directory
     for repository in config.repositories:
         commands.append(
             _guarded(
@@ -207,24 +223,28 @@ def add_exit_handlers(exit_handlers, config: CvmfsExecConfig, job_directory: str
     exit_handlers.add("%s -a" % shlex.quote("%s/.cvmfsexec/umountrepo" % job_directory))
 
 
-def wrap_command(config: CvmfsExecConfig, command: str) -> str:
+def wrap_command(config: CvmfsExecConfig, command: str, job_directory: str) -> str:
     """Wrap the job command to run under cvmfsexec for ``namespace`` mode.
 
-    The whole command is executed under ``cvmfsexec <repos> -- /bin/bash -c
-    ...`` so the real ``/cvmfs`` is available throughout. ``mountrepo`` mode
-    returns the command unchanged (its repositories are mounted by the preamble).
+    The whole command is executed under ``<job_directory>/cvmfsexec <repos> --
+    /bin/bash -c ...`` so the real ``/cvmfs`` is available throughout. The
+    launcher is the per-job copy installed by :func:`setup_commands`.
+    ``mountrepo`` mode returns the command unchanged (its repositories are
+    mounted by the preamble).
 
     The shell state the wrapped command needs (``TMP*``, ``GALAXY_*``, and the
     ``_galaxy_setup_environment`` function) is exported by the namespace-mode
     preamble (:func:`setup_commands`) so it crosses into the wrapped shell.
-    Namespace mode should still be validated on a namespace-capable host before
-    production use.
 
     >>> c = parse({"mode": "namespace", "path": "/opt/cvmfsexec", "repositories": ["data.galaxyproject.org"]})
-    >>> wrap_command(c, "run_tool --flag")
-    "/opt/cvmfsexec data.galaxyproject.org -- /bin/bash -c 'run_tool --flag'"
+    >>> wrap_command(c, "run_tool --flag", "/jobs/7")
+    "/jobs/7/cvmfsexec data.galaxyproject.org -- /bin/bash -c 'run_tool --flag'"
     """
     if config.mode != MODE_NAMESPACE:
         return command
     repositories = " ".join(shlex.quote(repository) for repository in config.repositories)
-    return "%s %s -- /bin/bash -c %s" % (shlex.quote(config.path), repositories, shlex.quote(command))
+    return "%s %s -- /bin/bash -c %s" % (
+        shlex.quote(_launcher(job_directory)),
+        repositories,
+        shlex.quote(command),
+    )

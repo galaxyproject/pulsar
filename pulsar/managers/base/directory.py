@@ -233,27 +233,28 @@ class DirectoryBaseManager(BaseManager):
         env: List[EnvVar] = [],
         setup_params: Optional[Dict[str, str]] = None,
     ) -> str:
+        job_directory = self.job_directory(job_id).job_directory
         command_line = self._expand_command_line(
             job_id,
             command_line,
             dependencies_description,
-            job_directory=self.job_directory(job_id).job_directory,
+            job_directory=job_directory,
         )
         cvmfsexec_config = self._cvmfsexec_config(setup_params)
         if cvmfsexec_config is not None:
-            # Wrap the command to run under cvmfsexec (namespace mode); no-op for
-            # mountrepo mode, where the container image path is remapped by a
-            # Galaxy file_actions rewrite rule instead.
-            command_line = cvmfsexec.wrap_command(cvmfsexec_config, command_line)
+            # Wrap the command to run under the job's cvmfsexec launcher (namespace
+            # mode); no-op for mountrepo mode, where the container image path is
+            # remapped by a Galaxy file_actions rewrite rule instead.
+            command_line = cvmfsexec.wrap_command(cvmfsexec_config, command_line, job_directory)
         script_env = self._job_template_env(job_id, command_line=command_line, env=env, setup_params=setup_params)
         if cvmfsexec_config is not None:
             # cvmfsexec preamble is injected directly into the job script template
             # (the $cvmfsexec_setup slot), not via the env mechanism: for mountrepo
             # mode the mount commands (using the absolute job directory so the mount
             # location matches the image path the client rewrote to
-            # __PULSAR_JOB_DIRECTORY__), and for namespace mode the exports that let
-            # the wrapped command see the job script's shell state.
-            job_directory = self.job_directory(job_id).job_directory
+            # __PULSAR_JOB_DIRECTORY__), and for namespace mode the launcher install
+            # and the exports that let the wrapped command see the job script's
+            # shell state. Both modes install the launcher into the job directory.
             script_env["cvmfsexec_setup"] = "\n".join(cvmfsexec.setup_commands(cvmfsexec_config, job_directory))
             # Collect cleanup into the job script's single EXIT handler; cvmfsexec
             # adds its unmount when running in mountrepo mode.
