@@ -23,7 +23,7 @@ WORK_DIR_OUTPUT = "Log.final.out"
 
 
 class _RecordingExecutor(RetryActionExecutor):
-    """The postprocess executor as production configures it, recording its backoff retries."""
+    """A postprocess executor configured with backoff retries (off by default), recording them."""
 
     def __init__(self):
         self.retried = []
