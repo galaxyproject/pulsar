@@ -68,6 +68,8 @@ class ResultsCollector:
         self.client_outputs = client_outputs
         self.pulsar_outputs = pulsar_outputs
         self.downloaded_working_directory_files = []
+        # Pulsar names of outputs whose collection found no source file.
+        self.missing_sources = set()
         self.exception_tracker = DownloadExceptionTracker()
         self.output_files = client_outputs.output_files
         self.working_directory_contents = pulsar_outputs.working_directory_contents or []
@@ -121,6 +123,9 @@ class ResultsCollector:
                 pulsar = self.pulsar_outputs.path_helper.remote_name(name)
                 if self._attempt_collect_output('output_workdir', path=output_file, name=pulsar):
                     self.downloaded_working_directory_files.append((pulsar, output_file))
+                if pulsar in self.missing_sources:
+                    # Like Galaxy's job script, keep the tool's regular output instead.
+                    continue
                 # Remove from full output_files list so don't try to download directly.
                 try:
                     self.output_files.remove(output_file)
@@ -264,6 +269,8 @@ class ResultsCollector:
                 )
                 return False
             if _allow_collect_failure(output_type, e):
+                if isinstance(e, FileNotFoundError):
+                    self.missing_sources.add(name)
                 log.warning(
                     "Allowed failure collecting output '%s' to %s, will not force job failure but generally"
                     " indicates a tool failure: %s",

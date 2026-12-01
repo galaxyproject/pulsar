@@ -653,21 +653,25 @@ def test_collect_workdir_output_with_negative_retries_is_still_copied(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "stray_files, write_output, expected",
+    "source, stray_files, write_output, expected",
     [
         # No match: the output the tool wrote to its regular path is kept.
-        (0, True, "written to output\n"),
+        ("stray.*.txt", 0, True, "written to output\n"),
         # Exactly one match: it replaces the tool's output.
-        (1, True, "stray 0\n"),
+        ("stray.*.txt", 1, True, "stray 0\n"),
         # Several matches: ambiguous, the tool's output is kept.
-        (2, True, "written to output\n"),
+        ("stray.*.txt", 2, True, "written to output\n"),
         # No match and no output written: nothing to collect, no failure.
-        (0, False, None),
+        ("stray.*.txt", 0, False, None),
+        # Exact name missing: the tool's output is kept.
+        ("stray.0.txt", 0, True, "written to output\n"),
+        # Exact name present: it replaces the tool's output.
+        ("stray.0.txt", 1, True, "stray 0\n"),
     ],
 )
-def test_collect_globbed_workdir_output_needs_exactly_one_match(tmp_path, stray_files, write_output, expected):
-    """A from_work_dir source is copied over the output only if it matches exactly
-    one file, as Galaxy's job script does. Otherwise the output the tool wrote
+def test_collect_workdir_output_falls_back_to_regular_output(tmp_path, source, stray_files, write_output, expected):
+    """A from_work_dir source is copied over the output only if it is one existing
+    file, as Galaxy's job script does. Otherwise the output the tool wrote
     itself is collected from the outputs directory."""
     pulsar_directory = tmp_path / "pulsar"
     working_directory = pulsar_directory / "working"
@@ -680,11 +684,11 @@ def test_collect_globbed_workdir_output_needs_exactly_one_match(tmp_path, stray_
         (outputs_directory / "dataset_1.dat").write_text("written to output\n")
     output_file = tmp_path / "galaxy" / "dataset_1.dat"
     galaxy_working_directory = tmp_path / "galaxy" / "working"
-    client = JobClient({"default_file_action": "copy"}, "1", None)
+    client = JobClient({"default_file_action": "copy", "output_collection_retries": "0"}, "1", None)
     client_outputs = ClientOutputs(
         working_directory=str(galaxy_working_directory),
         output_files=[str(output_file)],
-        work_dir_outputs=[(str(galaxy_working_directory / "stray.*.txt"), str(output_file))],
+        work_dir_outputs=[(str(galaxy_working_directory / source), str(output_file))],
     )
     pulsar_outputs = PulsarOutputs(
         sorted(os.listdir(working_directory)), sorted(os.listdir(outputs_directory)), [], []
