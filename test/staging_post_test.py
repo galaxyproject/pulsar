@@ -82,7 +82,7 @@ def test_missing_work_dir_output_is_not_retried_by_the_backoff_executor(sleeps):
         galaxy_output = _store_launch_config(job_directory, client_directory)
         executor = _RecordingExecutor()
 
-        assert postprocess(job_directory, executor, lambda: False)
+        postprocess(job_directory, executor, lambda: False)
 
         assert executor.retried == []
         backoff_sleep.assert_not_called()
@@ -109,7 +109,7 @@ def test_work_dir_output_visible_after_nfs_revalidation_is_collected(sleeps):
         nfs_sleep.side_effect = appears_while_sleeping
         executor = _RecordingExecutor()
 
-        assert postprocess(job_directory, executor, lambda: False)
+        postprocess(job_directory, executor, lambda: False)
 
         nfs_sleep.assert_called_once_with(client_util.OUTPUT_COLLECTION_RETRY_SLEEP)
         assert executor.retried == []
@@ -127,7 +127,7 @@ def test_several_missing_outputs_in_one_directory_wait_once(sleeps):
         _store_launch_config(job_directory, client_directory, names)
         executor = _RecordingExecutor()
 
-        assert postprocess(job_directory, executor, lambda: False)
+        postprocess(job_directory, executor, lambda: False)
 
         assert nfs_sleep.call_count == client_util.DEFAULT_OUTPUT_COLLECTION_RETRIES
         assert executor.retried == []
@@ -160,7 +160,7 @@ def test_missing_output_retries_are_configurable(sleeps, retries):
         job_directory.setup()
         _store_launch_config(job_directory, client_directory)
 
-        assert postprocess(
+        postprocess(
             job_directory, _RecordingExecutor(), lambda: False, output_collection_retries=retries
         )
 
@@ -177,9 +177,11 @@ def test_missing_regular_output_still_fails_collection(sleeps):
         executor = _RecordingExecutor()
         collector = PulsarServerOutputCollector(job_directory, executor, lambda: False)
 
-        with pytest.raises(FileNotFoundError, match=r"dataset_1\.dat"):
+        with pytest.raises(FileNotFoundError, match=r"dataset_1\.dat") as excinfo:
             collector.collect_output(None, "output", action, "dataset_1.dat")
 
+        # The staging failure reported to Galaxy names the output.
+        assert collector.failed_output_name(excinfo.value) == "dataset_1.dat"
         assert executor.retried == []
         backoff_sleep.assert_not_called()
         assert nfs_sleep.call_count == client_util.DEFAULT_OUTPUT_COLLECTION_RETRIES

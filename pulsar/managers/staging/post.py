@@ -11,6 +11,7 @@ from typing import (
     List,
     Optional,
     Set,
+    Tuple,
     TYPE_CHECKING,
 )
 
@@ -25,6 +26,10 @@ from pulsar.client.util import (
     retry_missing_source,
 )
 from pulsar.managers.util.retry import RetryActionExecutor
+from .failure import (
+    output_staging_failure,
+    raising_staging_failure,
+)
 from .metrics import (
     POSTPROCESS,
     record_transfer,
@@ -43,17 +48,21 @@ def postprocess(
     action_executor: "RetryActionExecutor",
     was_cancelled: Callable[[], Optional[bool]],
     output_collection_retries: int = DEFAULT_OUTPUT_COLLECTION_RETRIES,
-) -> bool:
-    # Returns True if outputs were collected.
-    if job_directory.has_metadata("launch_config"):
-        staging_config = (
-            job_directory.load_metadata("launch_config").get("remote_staging") or {}
+) -> None:
+    """Stage out the job's outputs.
+
+    Raises ``StagingFailure``, and only that, if any output could not be staged out.
+    """
+    with raising_staging_failure("outputs"):
+        if job_directory.has_metadata("launch_config"):
+            staging_config = (
+                job_directory.load_metadata("launch_config").get("remote_staging") or {}
+            )
+        else:
+            staging_config = {}
+        __collect_outputs(
+            job_directory, staging_config, action_executor, was_cancelled, output_collection_retries
         )
-    else:
-        staging_config = {}
-    return __collect_outputs(
-        job_directory, staging_config, action_executor, was_cancelled, output_collection_retries
-    )
 
 
 def __collect_outputs(
@@ -62,8 +71,7 @@ def __collect_outputs(
     action_executor: "RetryActionExecutor",
     was_cancelled,
     output_collection_retries: int,
-) -> bool:
-    collected = True
+) -> None:
     if "action_mapper" in staging_config:
         file_action_mapper = action_mapper.FileActionMapper(
             config=staging_config["action_mapper"]
@@ -85,8 +93,11 @@ def __collect_outputs(
         )
         if collection_failure_exceptions:
             log.warning("Failures collecting results %s" % collection_failure_exceptions)
-            collected = False
-    return collected
+            failures = [
+                (output_collector.failed_output_name(exc), exc)
+                for exc in collection_failure_exceptions
+            ]
+            raise output_staging_failure(failures) from collection_failure_exceptions[0]
 
 
 def __stage_out_transfer_metrics(
@@ -160,6 +171,16 @@ class PulsarServerOutputCollector:
         self.output_collection_retries = output_collection_retries
         # Directories whose NFS view a missing output's checks already revalidated.
         self._revalidated_directories: Set[str] = set()
+        # Errors raised by transfers, with the output each was for. ``ResultsCollector``
+        # decides which fail the job, so these are only looked up, never reported as is.
+        self._transfer_errors: List[Tuple[str, BaseException]] = []
+
+    def failed_output_name(self, exc: BaseException) -> Optional[str]:
+        """Name of the output whose transfer raised ``exc``, if a transfer raised it."""
+        for name, transfer_error in self._transfer_errors:
+            if transfer_error is exc:
+                return name
+        return None
 
     def collect_output(self, results_collector, output_type, action, name):
         def action_if_not_cancelled():
@@ -180,29 +201,37 @@ class PulsarServerOutputCollector:
             name = os.path.basename(action.path)
 
         pulsar_path = self.job_directory.calculate_path(name, output_type)
-        if action.staging_needed:
-            # A missing output is not transient: the tool did not write it, or was killed
-            # first. Retrying it with the executor's backoff only delays the job's terminal
-            # state while it holds a postprocess slot, so check here instead, giving NFS a
-            # few short revalidations to show a file the compute node just wrote. Once that
-            # has revalidated a directory, a later miss in it would find nothing new, so it
-            # fails at once. A job cancelled meanwhile stops the checks, and the executor
-            # then skips the output.
-            def require_output_unless_cancelled():
-                if not self.was_cancelled():
-                    _require_output_file(pulsar_path)
-
-            directory = os.path.dirname(pulsar_path)
-            retries = 0 if directory in self._revalidated_directories else self.output_collection_retries
-            try:
-                retry_missing_source(require_output_unless_cancelled, pulsar_path, retries)
-            except FileNotFoundError:
-                self._revalidated_directories.add(directory)
-                raise
         description = f"staging out file {pulsar_path} via {action}"
-        transferred = self.action_executor.execute(action_if_not_cancelled, description)
+        try:
+            if action.staging_needed:
+                self._wait_for_output(pulsar_path)
+            transferred = self.action_executor.execute(action_if_not_cancelled, description)
+        except Exception as e:
+            self._transfer_errors.append((name, e))
+            raise
         if self.metrics is not None and action.staging_needed and transferred:
             self.metrics.record_file(pulsar_path)
+
+    def _wait_for_output(self, pulsar_path: str) -> None:
+        """Raise ``FileNotFoundError`` if the output is still missing after the NFS checks."""
+        # A missing output is not transient: the tool did not write it, or was killed
+        # first. Retrying it with the executor's backoff only delays the job's terminal
+        # state while it holds a postprocess slot, so check here instead, giving NFS a
+        # few short revalidations to show a file the compute node just wrote. Once that
+        # has revalidated a directory, a later miss in it would find nothing new, so it
+        # fails at once. A job cancelled meanwhile stops the checks, and the executor
+        # then skips the output.
+        def require_output_unless_cancelled():
+            if not self.was_cancelled():
+                _require_output_file(pulsar_path)
+
+        directory = os.path.dirname(pulsar_path)
+        retries = 0 if directory in self._revalidated_directories else self.output_collection_retries
+        try:
+            retry_missing_source(require_output_unless_cancelled, pulsar_path, retries)
+        except FileNotFoundError:
+            self._revalidated_directories.add(directory)
+            raise
 
 
 def _require_output_file(path: str) -> None:
