@@ -1,5 +1,6 @@
 """Tests for ``pulsar.client.amqp_exchange``."""
 
+import os
 import threading
 import time
 
@@ -9,6 +10,7 @@ from pulsar.client import (
     amqp_exchange,
     amqp_exchange_factory,
 )
+from pulsar.client.util import MessageQueueUUIDStore
 from .test_utils import (
     skip_unless_module,
 )
@@ -283,6 +285,90 @@ def test_publish_kwds_explicit_retry_policy_wins_over_defaults():
     assert publish_kwds["retry_policy"]["interval_start"] == 7
     # Non-overridden defaults are still filled in.
     assert publish_kwds["retry_policy"]["interval_max"] == amqp_exchange_factory.DEFAULT_PUBLISH_RETRY_POLICY["interval_max"]
+
+
+class StoreSharedWithAnotherHandler(MessageQueueUUIDStore):
+    """Publish store in which a second process acknowledges a UUID mid-scan.
+
+    Galaxy job handlers share the publish store directory, and whichever handler
+    consumes an acknowledgement removes its UUID. ``acknowledge(uuid, after)``
+    arranges for a second store on the same directory to remove ``uuid`` right
+    after this store has listed it, read its time or read its payload.
+    """
+
+    def __init__(self, persistence_directory):
+        super().__init__(persistence_directory)
+        self.other_handler_store = MessageQueueUUIDStore(persistence_directory)
+        self.acknowledged_uuid = None
+        self.acknowledged_after = None
+
+    def acknowledge(self, uuid, after):
+        self.acknowledged_uuid = uuid
+        self.acknowledged_after = after
+
+    def __other_handler_acknowledges(self, uuid, after):
+        if uuid is not None and uuid == self.acknowledged_uuid and after == self.acknowledged_after:
+            del self.other_handler_store[uuid]
+            self.acknowledged_uuid = None
+
+    def __iter__(self):
+        listed = super().__iter__()
+        self.__other_handler_acknowledges(self.acknowledged_uuid, "listing")
+        return listed
+
+    def get_time(self, key):
+        mtime = super().get_time(key)
+        self.__other_handler_acknowledges(key, "get_time")
+        return mtime
+
+    def __getitem__(self, key):
+        payload = super().__getitem__(key)
+        self.__other_handler_acknowledges(key, "payload_read")
+        return payload
+
+
+@skip_unless_module("kombu")
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("acknowledged_after", ["listing", "get_time", "payload_read"])
+def test_republish_survives_acknowledgement_by_another_handler(tmp_path, acknowledged_after):
+    """A UUID another handler acknowledges during the scan used to raise
+    KeyError and end the acknowledgement manager thread, so that handler never
+    republished an unacknowledged message again.
+    """
+    exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, f"ack_race_{acknowledged_after}")
+    # Attached after construction so that no acknowledgement manager thread
+    # scans the store concurrently with the call under test.
+    store = StoreSharedWithAnotherHandler(str(tmp_path))
+    exchange.publish_uuid_store = store
+    with exchange.connection(exchange.url) as connection:
+        setup_queue = exchange._PulsarExchange__queue("setup")(connection.default_channel)
+        setup_queue.declare()
+        exchange.publish("setup", {"job_id": "1"})
+        exchange.publish("setup", {"job_id": "2"})
+        acknowledged_uuid, unacknowledged_uuid = sorted(store)
+        long_ago = time.time() - 10 * amqp_exchange.DEFAULT_REPUBLISH_TIME
+        for uuid in (acknowledged_uuid, unacknowledged_uuid):
+            os.utime(tmp_path / "acknowledge_uuids" / uuid, (long_ago, long_ago))
+        store.acknowledge(acknowledged_uuid, after=acknowledged_after)
+        failed = set()
+
+        exchange.republish_unacknowledged(failed)
+
+        assert list(store) == [unacknowledged_uuid]
+        assert store.get_time(unacknowledged_uuid) > long_ago
+        assert failed == set()
+        republished = []
+        message = setup_queue.get(no_ack=True)
+        while message is not None:
+            if message.payload.get(amqp_exchange.ACK_FORCE_NOACK_KEY):
+                republished.append(message.payload[amqp_exchange.ACK_UUID_KEY])
+            message = setup_queue.get(no_ack=True)
+        if acknowledged_after == "payload_read":
+            # Its payload was already loaded, so it goes out once more; the
+            # consumer drops the duplicate.
+            assert sorted(republished) == [acknowledged_uuid, unacknowledged_uuid]
+        else:
+            assert republished == [unacknowledged_uuid]
 
 
 __all__ = ["test_amqp"]
