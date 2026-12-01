@@ -1,6 +1,8 @@
 import tempfile
 import time
 
+import pytest
+
 from pulsar.client.util import MessageQueueUUIDStore
 
 
@@ -22,3 +24,16 @@ def test_uuid_store_iteration():
         del store["uuid-a"]
         assert list(store) == ["uuid-b"]
         assert store.get_time("uuid-b") <= time.time()
+
+
+def test_uuid_store_missing_key_raises_key_error(tmp_path):
+    """Every accessor reports a UUID removed by another process the same way."""
+    store = MessageQueueUUIDStore(str(tmp_path))
+    with pytest.raises(KeyError):
+        store["acknowledged-elsewhere"]
+    with pytest.raises(KeyError):
+        store.get_time("acknowledged-elsewhere")
+    with pytest.raises(KeyError):
+        store.set_time("acknowledged-elsewhere")
+    with pytest.raises(KeyError):
+        del store["acknowledged-elsewhere"]

@@ -317,8 +317,11 @@ class MessageQueueUUIDStore:
             f.write(json.dumps(value))
 
     def __getitem__(self, key):
-        with open(self.__path(key)) as f:
-            return json.loads(f.read())
+        try:
+            with open(self.__path(key)) as f:
+                return json.loads(f.read())
+        except FileNotFoundError:
+            raise KeyError(key)
 
     def __delitem__(self, key):
         try:

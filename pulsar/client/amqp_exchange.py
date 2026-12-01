@@ -273,33 +273,54 @@ class PulsarExchange:
         try:
             while True:
                 sleep(DEFAULT_ACK_MANAGER_SLEEP)
-                with self.publish_ack_lock:
-                    for unack_uuid in self.publish_uuid_store:
-                        if self.publish_uuid_store.get_time(unack_uuid) < time() - self.__republish_time:
-                            payload = self.__get_payload(unack_uuid, failed)
-                            if payload is None:
-                                continue
-                            payload[ACK_FORCE_NOACK_KEY] = True
-                            resubmit_queue = payload[ACK_SUBMIT_QUEUE_KEY]
-                            log.debug('UUID %s has not been acknowledged, '
-                                      'republishing original message on queue %s',
-                                      unack_uuid, resubmit_queue)
-                            try:
-                                self.publish(resubmit_queue, payload)
-                                self.publish_uuid_store.set_time(unack_uuid)
-                            except self.recoverable_exceptions as e:
-                                self.__handle_io_error(e)
-                                continue
+                self.republish_unacknowledged(failed)
         except Exception:
             log.exception("Problem with acknowledgement manager, leaving ack_manager method in problematic state!")
             raise
         log.debug('Acknowledgement manager thread exiting')
+
+    def republish_unacknowledged(self, failed):
+        """Republish the messages whose acknowledgement is overdue.
+
+        ``publish_ack_lock`` only serializes the threads of this process. The
+        publish store is a directory shared by every process that publishes to
+        and consumes the acknowledgement queues of this manager (e.g. all Galaxy
+        job handlers), so any of them can remove a UUID while it is examined
+        here. A UUID that is gone has been acknowledged and is skipped.
+        """
+        with self.publish_ack_lock:
+            for unack_uuid in self.publish_uuid_store:
+                try:
+                    last_published = self.publish_uuid_store.get_time(unack_uuid)
+                except KeyError:
+                    self.__acknowledged_by_other_process(unack_uuid, failed)
+                    continue
+                if last_published < time() - self.__republish_time:
+                    payload = self.__get_payload(unack_uuid, failed)
+                    if payload is None:
+                        continue
+                    payload[ACK_FORCE_NOACK_KEY] = True
+                    resubmit_queue = payload[ACK_SUBMIT_QUEUE_KEY]
+                    log.debug('UUID %s has not been acknowledged, '
+                              'republishing original message on queue %s',
+                              unack_uuid, resubmit_queue)
+                    try:
+                        self.publish(resubmit_queue, payload)
+                        try:
+                            self.publish_uuid_store.set_time(unack_uuid)
+                        except KeyError:
+                            self.__acknowledged_by_other_process(unack_uuid, failed)
+                    except self.recoverable_exceptions as e:
+                        self.__handle_io_error(e)
+                        continue
 
     def __get_payload(self, uuid, failed):
         """Retry reading a message from the publish_uuid_store once, delete on the second failure."""
         # Caller should have the publish_uuid_store lock
         try:
             return self.publish_uuid_store[uuid]
+        except KeyError:
+            self.__acknowledged_by_other_process(uuid, failed)
         except Exception as exc:
             msg = "Failed to load payload from publish store for UUID %s, %s: %s"
             if uuid in failed:
@@ -309,6 +330,10 @@ class PulsarExchange:
                 log.error(msg, uuid, "will try agan", str(exc))
                 failed.add(uuid)
         return None
+
+    def __acknowledged_by_other_process(self, uuid, failed):
+        log.debug('UUID %s was acknowledged through another process sharing the publish store', uuid)
+        failed.discard(uuid)
 
     def __discard_publish_uuid(self, uuid, failed):
         try:
