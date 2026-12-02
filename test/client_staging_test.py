@@ -12,7 +12,10 @@ import requests
 from galaxy.tool_util.deps.dependencies import DependenciesDescription
 from galaxy.tool_util.deps.requirements import ToolRequirement
 
-from pulsar.client import client as client_module
+from pulsar.client import (
+    client as client_module,
+    util as client_util,
+)
 from pulsar.client.client import JobClient
 from pulsar.client.exceptions import PulsarClientTransportError
 from pulsar.client.manager import build_client_manager
@@ -555,9 +558,10 @@ def test_collect_output_tolerates_403_transport_error_for_workdir_output():
 
 
 
-def _finish_job_with_copied_workdir_output(tmp_path, source_contents, **destination_params):
+def _finish_job_with_copied_workdir_output(tmp_path, source_contents, listed=True, **destination_params):
     """Collect one from_work_dir output with the copy action, as an embedded
-    runner does. Returns the collection failures and the Galaxy output path."""
+    runner does. ``listed`` says whether Pulsar's working directory listing
+    shows the source. Returns the collection failures and the Galaxy output path."""
     working_directory = tmp_path / "pulsar" / "working"
     working_directory.mkdir(parents=True)
     if source_contents is not None:
@@ -570,7 +574,7 @@ def _finish_job_with_copied_workdir_output(tmp_path, source_contents, **destinat
         output_files=[str(output_file)],
         work_dir_outputs=[(str(galaxy_working_directory / "out.txt"), str(output_file))],
     )
-    pulsar_outputs = PulsarOutputs(["out.txt"], [], [], [])
+    pulsar_outputs = PulsarOutputs(["out.txt"] if listed else [], [], [], [])
 
     def output_path(name, job_id, path_type):
         return {"path": str(working_directory / name)}
@@ -600,7 +604,21 @@ def test_collect_workdir_output_retries_until_source_is_visible(tmp_path):
     assert failures == []
     assert output_file.read_text() == "tool output"
     assert len(attempts) == 2
-    sleep.assert_called_once_with(client_module.OUTPUT_COLLECTION_RETRY_SLEEP)
+    sleep.assert_called_once_with(client_util.OUTPUT_COLLECTION_RETRY_SLEEP)
+
+
+def test_collect_workdir_output_missing_from_listing_is_still_retried(tmp_path):
+    """The listing Pulsar returns can miss a file NFS has not shown yet. An exact
+    from_work_dir name absent from it is still attempted, and so retried; only a
+    glob needs a match in the listing."""
+    with mock.patch.object(time, "sleep") as sleep:
+        failures, output_file = _finish_job_with_copied_workdir_output(
+            tmp_path, None, listed=False, output_collection_retries="2"
+        )
+
+    assert failures == []
+    assert not output_file.exists()
+    assert sleep.call_count == 2
 
 
 def test_collect_workdir_output_never_visible_is_allowed_failure(tmp_path, caplog):
@@ -621,22 +639,39 @@ def test_collect_workdir_output_never_visible_is_allowed_failure(tmp_path, caplo
     assert str(output_file) in warning[0]
 
 
+def test_collect_workdir_output_with_negative_retries_is_still_copied(tmp_path):
+    """A negative output_collection_retries counts as no retries; the output is
+    still copied rather than silently skipped."""
+    with mock.patch.object(time, "sleep") as sleep:
+        failures, output_file = _finish_job_with_copied_workdir_output(
+            tmp_path, "tool output", output_collection_retries="-1"
+        )
+
+    assert failures == []
+    assert output_file.read_text() == "tool output"
+    sleep.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    "stray_files, write_output, expected",
+    "source, stray_files, write_output, expected",
     [
         # No match: the output the tool wrote to its regular path is kept.
-        (0, True, "written to output\n"),
+        ("stray.*.txt", 0, True, "written to output\n"),
         # Exactly one match: it replaces the tool's output.
-        (1, True, "stray 0\n"),
+        ("stray.*.txt", 1, True, "stray 0\n"),
         # Several matches: ambiguous, the tool's output is kept.
-        (2, True, "written to output\n"),
+        ("stray.*.txt", 2, True, "written to output\n"),
         # No match and no output written: nothing to collect, no failure.
-        (0, False, None),
+        ("stray.*.txt", 0, False, None),
+        # Exact name missing: the tool's output is kept.
+        ("stray.0.txt", 0, True, "written to output\n"),
+        # Exact name present: it replaces the tool's output.
+        ("stray.0.txt", 1, True, "stray 0\n"),
     ],
 )
-def test_collect_globbed_workdir_output_needs_exactly_one_match(tmp_path, stray_files, write_output, expected):
-    """A from_work_dir source is copied over the output only if it matches exactly
-    one file, as Galaxy's job script does. Otherwise the output the tool wrote
+def test_collect_workdir_output_falls_back_to_regular_output(tmp_path, source, stray_files, write_output, expected):
+    """A from_work_dir source is copied over the output only if it is one existing
+    file, as Galaxy's job script does. Otherwise the output the tool wrote
     itself is collected from the outputs directory."""
     pulsar_directory = tmp_path / "pulsar"
     working_directory = pulsar_directory / "working"
@@ -649,11 +684,11 @@ def test_collect_globbed_workdir_output_needs_exactly_one_match(tmp_path, stray_
         (outputs_directory / "dataset_1.dat").write_text("written to output\n")
     output_file = tmp_path / "galaxy" / "dataset_1.dat"
     galaxy_working_directory = tmp_path / "galaxy" / "working"
-    client = JobClient({"default_file_action": "copy"}, "1", None)
+    client = JobClient({"default_file_action": "copy", "output_collection_retries": "0"}, "1", None)
     client_outputs = ClientOutputs(
         working_directory=str(galaxy_working_directory),
         output_files=[str(output_file)],
-        work_dir_outputs=[(str(galaxy_working_directory / "stray.*.txt"), str(output_file))],
+        work_dir_outputs=[(str(galaxy_working_directory / source), str(output_file))],
     )
     pulsar_outputs = PulsarOutputs(
         sorted(os.listdir(working_directory)), sorted(os.listdir(outputs_directory)), [], []
