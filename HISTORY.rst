@@ -6,7 +6,7 @@ History
 .. to_doc
 
 ---------------------
-0.16.4.dev0
+0.16.4 (2026-12-03)
 ---------------------
 * Report why a job failed while staging its files. Pulsar now sets the runner
   state ``input_staging_failed`` (the job never ran) or

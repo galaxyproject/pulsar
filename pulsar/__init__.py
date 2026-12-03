@@ -1,4 +1,4 @@
-__version__ = '0.16.4.dev0'
+__version__ = '0.16.4'
 
 PROJECT_NAME = "pulsar"
 PROJECT_OWNER = PROJECT_USERAME = "galaxyproject"
