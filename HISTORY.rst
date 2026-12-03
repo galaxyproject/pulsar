@@ -8,6 +8,43 @@ History
 ---------------------
 0.16.4.dev0
 ---------------------
+* Report why a job failed while staging its files. Pulsar now sets the runner
+  state ``input_staging_failed`` (the job never ran) or
+  ``output_staging_failed`` (the job ran, but its outputs could not be staged
+  out), with a message naming the file and the HTTP status or error kind, so
+  Galaxy can show the reason and resubmit rules can match on it. The message
+  never includes the staging URL, which carries the job key. A job whose input
+  staging failed can now be resubmitted to the same Pulsar instead of being
+  reported as ``preprocessing`` until Galaxy gives up, and launch failures are
+  written to the job's stderr. `Pull Request 593`_
+* Don't run a missing output through the ``postprocess_action_*`` backoff
+  retries when Pulsar stages outputs out itself. A failed job with missing
+  ``from_work_dir`` outputs no longer spends minutes retrying while holding a
+  ``postprocess_max_concurrent`` slot. A missing output gets a bounded NFS
+  re-check instead (none when the tool exited non-zero), set with the new
+  ``output_collection_retries`` manager option (default ``3``, ``0`` disables
+  it). A negative ``output_collection_retries`` destination parameter no
+  longer skips Galaxy-side copy and hardlink output collection.
+  `Pull Request 592`_
+* Run a per-job copy of the cvmfsexec launcher in ``namespace`` mode, as
+  ``mountrepo`` mode already does, so concurrent jobs no longer remove each
+  other's mount root ("Stale file handle" errors, and jobs reported ok without
+  an exit code). A failed cvmfsexec preamble now records return code ``1``.
+  **Note:** each namespace-mode job now copies and extracts the launcher, and
+  starts with an empty cvmfs cache unless an alien cache or
+  ``CVMFS_CACHE_BASE`` is configured. `Pull Request 595`_
+* Keep the AMQP acknowledgement manager thread alive when another job handler
+  sharing the ``persistence_directory`` acknowledges a message during its scan.
+  A ``KeyError`` used to end the thread, so that handler stopped republishing
+  unacknowledged messages until restarted. `Pull Request 596`_
+* Treat a Slurm job that aged out of ``scontrol`` as finished when ``sacct``
+  reports "Slurm accounting storage is disabled" in lower case, instead of
+  logging a traceback on every poll and reporting the job as failed.
+  `Pull Request 591`_
+* Collect a ``from_work_dir`` glob output only when it matches exactly one
+  file, as Galaxy's job script does, instead of returning an empty dataset
+  when nothing matches or taking the first of several matches.
+  `Pull Request 594`_
 
 
 
@@ -886,6 +923,12 @@ History
 
 
 .. github_links
+.. _Pull Request 596: https://github.com/galaxyproject/pulsar/pull/596
+.. _Pull Request 595: https://github.com/galaxyproject/pulsar/pull/595
+.. _Pull Request 594: https://github.com/galaxyproject/pulsar/pull/594
+.. _Pull Request 593: https://github.com/galaxyproject/pulsar/pull/593
+.. _Pull Request 592: https://github.com/galaxyproject/pulsar/pull/592
+.. _Pull Request 591: https://github.com/galaxyproject/pulsar/pull/591
 .. _Pull Request 589: https://github.com/galaxyproject/pulsar/pull/589
 .. _Pull Request 588: https://github.com/galaxyproject/pulsar/pull/588
 .. _Pull Request 587: https://github.com/galaxyproject/pulsar/pull/587
