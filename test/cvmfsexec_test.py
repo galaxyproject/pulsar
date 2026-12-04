@@ -136,3 +136,54 @@ def test_wrap_command_mountrepo_is_noop():
         "repositories": ["singularity.galaxyproject.org"],
     })
     assert cvmfsexec.wrap_command(config, "run_tool", "/jobs/7") == "run_tool"
+
+
+LAUNCHER_DIR_CONFIG = {
+    "mode": "namespace",
+    "path": "/opt/cvmfsexec",
+    "repositories": ["data.galaxyproject.org"],
+    "launcher_dir": "$TMPDIR",
+}
+
+
+def test_parse_launcher_dir_requires_namespace_mode():
+    with pytest.raises(ValueError):
+        cvmfsexec.parse(dict(LAUNCHER_DIR_CONFIG, mode="mountrepo"))
+
+
+@pytest.mark.parametrize("launcher_dir", ["relative/dir", "$(touch pwned)", "/tmp/a b", '/tmp/"x"', "$TMPDIR;rm"])
+def test_parse_launcher_dir_rejects_unsafe_values(launcher_dir):
+    with pytest.raises(ValueError):
+        cvmfsexec.parse(dict(LAUNCHER_DIR_CONFIG, launcher_dir=launcher_dir))
+
+
+@pytest.mark.parametrize("launcher_dir", ["$TMPDIR", "${TMPDIR}/pulsar", "/local/scratch"])
+def test_parse_launcher_dir_accepts_paths_and_variables(launcher_dir):
+    assert cvmfsexec.parse(dict(LAUNCHER_DIR_CONFIG, launcher_dir=launcher_dir)).launcher_dir == launcher_dir
+
+
+def test_setup_commands_namespace_launcher_dir():
+    config = cvmfsexec.parse(LAUNCHER_DIR_CONFIG)
+    assert cvmfsexec.setup_commands(config, "/jobs/7", RETURN_CODE_PATH) == [
+        _guarded('mkdir -p "$TMPDIR"/cvmfsexec-7', "failed to create launcher_dir"),
+        _guarded('cp /opt/cvmfsexec "$TMPDIR"/cvmfsexec-7/cvmfsexec', "failed to install launcher"),
+        _guarded('"$TMPDIR"/cvmfsexec-7/cvmfsexec -v >/dev/null', "failed to bootstrap dist tree"),
+        _guarded('[ -d "$TMPDIR"/cvmfsexec-7/.cvmfsexec ]', "path is not a self-extracting distribution (makedist -o)"),
+        "export TMP TEMP TMPDIR",
+        "export GALAXY_VIRTUAL_ENV _GALAXY_VIRTUAL_ENV GALAXY_LIB GALAXY_PYTHON",
+        "export -f _galaxy_setup_environment",
+    ]
+
+
+def test_wrap_command_namespace_launcher_dir():
+    config = cvmfsexec.parse(LAUNCHER_DIR_CONFIG)
+    assert cvmfsexec.wrap_command(config, "run_tool", "/jobs/7") == (
+        "\"$TMPDIR\"/cvmfsexec-7/cvmfsexec data.galaxyproject.org -- /bin/bash -c run_tool"
+    )
+
+
+def test_add_exit_handlers_namespace_launcher_dir_removes_copy():
+    from pulsar.managers.util.job_script import ExitHandlers
+    handlers = ExitHandlers()
+    cvmfsexec.add_exit_handlers(handlers, cvmfsexec.parse(LAUNCHER_DIR_CONFIG), "/jobs/7")
+    assert handlers.commands == ['rm -rf "$TMPDIR"/cvmfsexec-7']
