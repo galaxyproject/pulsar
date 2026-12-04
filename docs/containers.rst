@@ -93,6 +93,24 @@ the self-extracting distribution built with ``makedist -o``, not the
 when unprivileged user namespaces and fuse mounts are not enabled on the compute
 nodes, as discussed in the cvmfsexec_ documentation.
 
+In ``namespace`` mode, ``launcher_dir`` places each job's copy of the launcher,
+and with it the ``.cvmfsexec`` tree, outside the job directory. Use it when job
+directories live on a shared filesystem (NFS, Lustre, GPFS) where the cvmfsexec
+mount root and sockets do not work well. It takes an absolute path or one
+starting with an environment variable that is set on the compute node, such as
+``$TMPDIR``. Each job gets its own ``cvmfsexec-<job id>`` directory there,
+removed when the job ends:
+
+.. code-block:: yaml
+
+   cvmfsexec:
+     mode: namespace
+     path: /path/to/cvmfsexec
+     launcher_dir: $TMPDIR
+     repositories:
+       - data.galaxyproject.org
+       - singularity.galaxyproject.org
+
 Building the self-contained distribution
 ''''''''''''''''''''''''''''''''''''''''
 
