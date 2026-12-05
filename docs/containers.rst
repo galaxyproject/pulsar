@@ -94,12 +94,21 @@ when unprivileged user namespaces and fuse mounts are not enabled on the compute
 nodes, as discussed in the cvmfsexec_ documentation.
 
 In ``namespace`` mode, ``launcher_dir`` places each job's copy of the launcher,
-and with it the ``.cvmfsexec`` tree, outside the job directory. Use it when job
-directories live on a shared filesystem (NFS, Lustre, GPFS) where the cvmfsexec
-mount root and sockets do not work well. It takes an absolute path or one
-starting with an environment variable that is set on the compute node, such as
-``$TMPDIR``. Each job gets its own ``cvmfsexec-<job id>`` directory there,
-removed when the job ends:
+and with it the ``.cvmfsexec`` tree (mount root, sockets and default cache),
+outside the job directory. Use it when job directories live on a shared
+filesystem (NFS, Lustre, GPFS): the cvmfsexec README recommends local disk for
+the cache, because its many file accesses and locks can overwhelm a shared
+filesystem. If only the cache is the concern, setting ``CVMFS_CACHE_BASE`` in the
+distribution's ``etc/cvmfs/default.local`` to node-local disk is enough and needs
+no Pulsar option.
+
+``launcher_dir`` takes an absolute path or one starting with an environment
+variable that is set on the compute node, such as ``$TMPDIR``. Each job creates
+a fresh directory there with ``mktemp -d`` (``cvmfsexec-XXXXXX``, mode 0700),
+prints it to the job's stderr, and removes it when the job ends. Note that
+Pulsar's job script sets ``TMPDIR`` to ``<job directory>/tmp`` when the node
+sets none of ``TMPDIR``, ``TMP`` or ``TEMP``, so ``$TMPDIR`` then points back to
+the job directory:
 
 .. code-block:: yaml
 

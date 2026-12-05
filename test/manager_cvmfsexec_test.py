@@ -166,6 +166,7 @@ class CvmfsExecManagerTest(BaseManagerTestCase):
             assert not os.path.exists(os.path.join(job_dir, ".cvmfsexec"))
             assert not os.path.exists(os.path.join(job_dir, "cvmfsexec"))
             assert os.listdir(local_dir) == []
+            assert ("cvmfsexec: launcher in %s/cvmfsexec-" % local_dir).encode() in manager.job_stderr_contents(job_id)
             manager.clean(job_id)
         finally:
             shutil.rmtree(shared_dir)

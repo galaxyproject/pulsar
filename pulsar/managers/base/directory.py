@@ -259,7 +259,8 @@ class DirectoryBaseManager(BaseManager):
             # location matches the image path the client rewrote to
             # __PULSAR_JOB_DIRECTORY__), and for namespace mode the launcher install
             # and the exports that let the wrapped command see the job script's
-            # shell state. Both modes install the launcher into the job directory.
+            # shell state. Both modes install the launcher into the job directory,
+            # or for namespace mode into a fresh directory under launcher_dir.
             script_env["cvmfsexec_setup"] = "\n".join(
                 cvmfsexec.setup_commands(cvmfsexec_config, job_directory, self._return_code_path(job_id))
             )
