@@ -98,9 +98,9 @@ and with it the ``.cvmfsexec`` tree (mount root, sockets and default cache),
 outside the job directory. Use it when job directories live on a shared
 filesystem (NFS, Lustre, GPFS): the cvmfsexec README recommends local disk for
 the cache, because its many file accesses and locks can overwhelm a shared
-filesystem. If only the cache is the concern, setting ``CVMFS_CACHE_BASE`` in the
-distribution's ``etc/cvmfs/default.local`` to node-local disk is enough and needs
-no Pulsar option.
+filesystem. With the default per-job cache, every job downloads and writes the
+repository catalogs it touches; for ``singularity.galaxyproject.org`` the
+catalog of ``/all`` alone is about 650 MB.
 
 ``launcher_dir`` takes an absolute path or one starting with an environment
 variable that is set on the compute node, such as ``$TMPDIR``. Each job creates
