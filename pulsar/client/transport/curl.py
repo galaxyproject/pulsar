@@ -137,7 +137,9 @@ def _download(url, path: str, resume_from: int):
     buf = _open_output(path, 'ab' if resume_from else 'wb')
     try:
         with _curl_object_for_url(url) as c:
-            c.setopt(c.WRITEFUNCTION, buf.write)
+            body = _SuccessBodyWriter(buf, success_codes)
+            c.setopt(c.HEADERFUNCTION, body.header)
+            c.setopt(c.WRITEFUNCTION, body.write)
             # Galaxy may redirect staging requests (e.g. to a presigned object store URL).
             c.setopt(c.FOLLOWLOCATION, 1)
             c.setopt(c.MAXREDIRS, MAX_REDIRECTS)
@@ -154,6 +156,29 @@ def _download(url, path: str, resume_from: int):
                 )
     finally:
         buf.close()
+
+
+class _SuccessBodyWriter:
+    """Write a response body to ``buf`` only if its status is in ``success_codes``.
+
+    An error response's body (e.g. a proxy's 502 page) stays out of the file,
+    because a retry resumes the download after whatever the file holds. pycurl
+    refuses ``getinfo`` while a transfer runs, so the status comes from the
+    status line of each response (one per redirect).
+    """
+
+    def __init__(self, buf, success_codes):
+        self.buf = buf
+        self.success_codes = success_codes
+        self.status = None
+
+    def header(self, line: bytes):
+        if line.startswith(b"HTTP/"):
+            self.status = int(line.split()[1])
+
+    def write(self, data: bytes):
+        if self.status in self.success_codes:
+            self.buf.write(data)
 
 
 def _open_output(output_path, mode='wb'):
