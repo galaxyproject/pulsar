@@ -105,17 +105,21 @@ no Pulsar option.
 ``launcher_dir`` takes an absolute path or one starting with an environment
 variable that is set on the compute node, such as ``$TMPDIR``. Each job creates
 a fresh directory there with ``mktemp -d`` (``cvmfsexec-XXXXXX``, mode 0700),
-prints it to the job's stderr, and removes it when the job ends. Note that
-Pulsar's job script sets ``TMPDIR`` to ``<job directory>/tmp`` when the node
-sets none of ``TMPDIR``, ``TMP`` or ``TEMP``, so ``$TMPDIR`` then points back to
-the job directory:
+prints it to the job's stderr, and removes it when the job ends.
+
+``$TMPDIR`` is often not node-local inside a Pulsar job: Pulsar's job script
+sets it to ``<job directory>/tmp`` when the node sets none of ``TMPDIR``,
+``TMP`` or ``TEMP``, and Galaxy destinations commonly set ``TMPDIR`` to the
+job's temporary directory as well. Prefer a variable only the scheduler or site
+sets, or a fixed node-local path, and check the ``cvmfsexec: launcher in`` line
+in the job's stderr:
 
 .. code-block:: yaml
 
    cvmfsexec:
      mode: namespace
      path: /path/to/cvmfsexec
-     launcher_dir: $TMPDIR
+     launcher_dir: /local/scratch
      repositories:
        - data.galaxyproject.org
        - singularity.galaxyproject.org
