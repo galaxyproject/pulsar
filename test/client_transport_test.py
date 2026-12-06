@@ -275,6 +275,41 @@ def test_curl_get_file_restarts_when_server_refuses_the_resume_range(tmp_path):
         assert output.read_bytes() == b" Test123 "
 
 
+class _RangeServingApp:
+    """WSGI app serving ``contents`` that answers HEAD and honours Range, like
+    an object store a staging URL redirects to."""
+
+    def __init__(self, contents):
+        self.contents = contents
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            start_response("200 OK", [("Content-Length", str(len(self.contents)))])
+            return [b""]
+        range_header = environ.get("HTTP_RANGE")
+        if range_header:
+            start = int(range_header[len("bytes="):].rstrip("-"))
+            body = self.contents[start:]
+            start_response("206 Partial Content", [
+                ("Content-Length", str(len(body))),
+                ("Content-Range", f"bytes {start}-{len(self.contents) - 1}/{len(self.contents)}"),
+            ])
+            return [body]
+        start_response("200 OK", [("Content-Length", str(len(self.contents)))])
+        return [self.contents]
+
+
+@skip_unless_module("pycurl")
+def test_curl_get_file_retry_after_error_response_keeps_error_body_out(tmp_path):
+    contents = b"line 1\nline 2\nline 3\n" * 10
+    flaky = _FlakyApp(_RangeServingApp(contents), fail_count=1)
+    with server_for_test_app(TestApp(flaky)) as server:
+        output = tmp_path / "out"
+        executor = RetryActionExecutor(max_retries=1, interval_start=0.01, interval_step=0.01, interval_max=0.05)
+        executor.execute(lambda: get_file(server.application_url, str(output)), "curl-transient-test")
+        assert output.read_bytes() == contents
+
+
 def test_urllib_status_code():
     """The urllib transport must surface the HTTP status code on the raised
     PulsarClientTransportError so retry classifiers can read it."""
