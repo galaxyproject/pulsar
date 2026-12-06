@@ -74,7 +74,7 @@ def post_file(url, path):
     if not os.path.exists(path):
         # pycurl doesn't always produce a great exception for this,
         # wrap it in a better one.
-        message = NO_SUCH_FILE_MESSAGE % (path, url)
+        message = NO_SUCH_FILE_MESSAGE % (path, _without_query(url))
         raise FileNotFoundError(message)
     with _curl_object_for_url(url) as c:
         c.setopt(c.HTTPPOST, [("file", (c.FORM_FILE, path.encode('ascii')))])
@@ -84,7 +84,7 @@ def post_file(url, path):
             raise PulsarClientTransportError(
                 code=PulsarClientTransportError.NOT_200,
                 transport_code=status_code,
-                transport_message=POST_FAILED_MESSAGE % (url, status_code),
+                transport_message=POST_FAILED_MESSAGE % (_without_query(url), status_code),
             )
 
 
@@ -93,12 +93,16 @@ def get_size(url) -> int:
         url, headers={"accept-encoding": "identity"}, allow_redirects=True, timeout=GET_SIZE_TIMEOUT
     ) as response:
         if response.status_code >= 299:
-            log.warning("Response to HEAD request for '%s' with status code %s, cannot resume download", url, response.status_code)
+            log.warning(
+                "Response to HEAD request for '%s' with status code %s, cannot resume download",
+                _without_query(url),
+                response.status_code,
+            )
             return -1
         try:
             return int(response.headers["content-length"])
         except KeyError:
-            log.error("'content-length' header not sent for '%s', cannot resume download", url)
+            log.error("'content-length' header not sent for '%s', cannot resume download", _without_query(url))
             return -1
 
 
@@ -120,8 +124,17 @@ def get_file(url, path: str):
         if not (resume_from and _resume_refused(exc)):
             raise
         # The partial file can never be completed from here.
-        log.info("server for %s cannot resume this transfer, downloading it again", url)
+        log.info("server for %s cannot resume this transfer, downloading it again", _without_query(url))
         _download(url, path, 0)
+
+
+def _without_query(url: str) -> str:
+    """``url`` as logs and error messages show it: without its query, which may hold credentials.
+
+    Galaxy puts its job key, the signature of a staging URL or that of a presigned URL there, and
+    a resubmitted job's URLs still work.
+    """
+    return url.split("?", 1)[0]
 
 
 def _resume_refused(exc: PulsarClientTransportError) -> bool:
@@ -144,7 +157,7 @@ def _download(url, path: str, resume_from: int):
             c.setopt(c.FOLLOWLOCATION, 1)
             c.setopt(c.MAXREDIRS, MAX_REDIRECTS)
             if resume_from:
-                log.info('transfer of %s will resume at %s bytes', url, resume_from)
+                log.info('transfer of %s will resume at %s bytes', _without_query(url), resume_from)
                 c.setopt(c.RESUME_FROM, resume_from)
             _perform(c)
             status_code = int(c.getinfo(HTTP_CODE))
@@ -152,7 +165,7 @@ def _download(url, path: str, resume_from: int):
                 raise PulsarClientTransportError(
                     code=PulsarClientTransportError.NOT_200,
                     transport_code=status_code,
-                    transport_message=GET_FAILED_MESSAGE % (url, status_code),
+                    transport_message=GET_FAILED_MESSAGE % (_without_query(url), status_code),
                 )
     finally:
         buf.close()

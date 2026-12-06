@@ -1,4 +1,5 @@
 import contextlib
+import logging
 import os
 import threading
 from pathlib import Path
@@ -308,6 +309,82 @@ def test_curl_get_file_retry_after_error_response_keeps_error_body_out(tmp_path)
         executor = RetryActionExecutor(max_retries=1, interval_start=0.01, interval_step=0.01, interval_max=0.05)
         executor.execute(lambda: get_file(server.application_url, str(output)), "curl-transient-test")
         assert output.read_bytes() == contents
+
+
+# The credentials Galaxy puts in the queries of the URLs it gives Pulsar: its job key, the
+# signatures of its staging URLs, and those of presigned object store URLs.
+CREDENTIALS = ("jobkeysecret", "stagingsignature", "presignedsignature")
+CREDENTIALS_QUERY = "?path=/data/input.dat&job_key=jobkeysecret&sig=stagingsignature&X-Amz-Signature=presignedsignature"
+
+
+def _assert_names_the_url_but_not_its_query(text, url):
+    assert url in text
+    for credential in CREDENTIALS:
+        assert credential not in text
+    assert "path=/data/input.dat" not in text
+
+
+class _HeadRefusingApp:
+    """WSGI app serving ``contents`` that refuses HEAD, so a partial download cannot be sized."""
+
+    def __init__(self, contents):
+        self.contents = contents
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            start_response("403 Forbidden", [("Content-Length", "0")])
+            return [b""]
+        start_response("200 OK", [("Content-Length", str(len(self.contents)))])
+        return [self.contents]
+
+
+@skip_unless_module("pycurl")
+@pytest.mark.parametrize(
+    "app",
+    [
+        # Logs the URL as the transfer resumes, and again as it restarts.
+        _RangeRefusingApp(b" Test123 ", reported_size=100),
+        _HeadRefusingApp(b" Test123 "),
+    ],
+    ids=["resume-refused", "head-refused"],
+)
+def test_curl_logs_name_the_url_but_not_its_query(tmp_path, caplog, app):
+    # A resubmitted job's URLs still work: a log line holding one would let its reader fetch the job's files.
+    with server_for_test_app(TestApp(app)) as server:
+        output = tmp_path / "out"
+        output.write_bytes(b" Tes")
+        with caplog.at_level(logging.INFO, logger=curl_transport.__name__):
+            get_file(server.application_url + CREDENTIALS_QUERY, str(output))
+    assert output.read_bytes() == b" Test123 "
+    assert caplog.records
+    for record in caplog.records:
+        _assert_names_the_url_but_not_its_query(record.getMessage(), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_get_file_error_names_the_url_but_not_its_query(tmp_path):
+    with files_server() as (server, directory):
+        with pytest.raises(PulsarClientTransportError) as raised:
+            get_file(server.application_url + CREDENTIALS_QUERY, str(tmp_path / "out"))
+    _assert_names_the_url_but_not_its_query(str(raised.value), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_post_file_error_names_the_url_but_not_its_query(tmp_path):
+    local_file = tmp_path / "local"
+    local_file.write_bytes(b"output")
+    with files_server() as (server, directory):
+        with pytest.raises(PulsarClientTransportError) as raised:
+            post_file(server.application_url + CREDENTIALS_QUERY.replace("/data/", "/usr/bin/"), str(local_file))
+    _assert_names_the_url_but_not_its_query(str(raised.value), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_post_file_of_a_missing_file_names_the_url_but_not_its_query(tmp_path):
+    url = "http://galaxy.example/api/jobs/1/files"
+    with pytest.raises(FileNotFoundError) as raised:
+        post_file(url + CREDENTIALS_QUERY, str(tmp_path / "missing"))
+    _assert_names_the_url_but_not_its_query(str(raised.value), url)
 
 
 def test_urllib_status_code():
