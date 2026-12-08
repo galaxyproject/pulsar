@@ -74,7 +74,7 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
         size = os.path.getsize(path) - offset
     with open(path, "rb") as source:
         source.seek(offset)
-        body = _FileRange(source, size)
+        body = FileRange(source, size)
         # Not following redirects, as the curl transport doesn't: the body can't be
         # sent again, and a redirect to a page answering 2xx would pass for success.
         with requests.put(
@@ -95,8 +95,11 @@ def raise_unless_success(response: requests.Response) -> None:
         raise requests.HTTPError(f"{response.status_code} answer, expected 2xx, for url: {response.url}", response=response)
 
 
-class _FileRange:
-    """At most ``size`` bytes of an open file, read in chunks; its length sets Content-Length."""
+class FileRange:
+    """At most ``size`` bytes of an open file, read in chunks; its length sets Content-Length.
+
+    Also the curl ``put_file``'s read callback.
+    """
 
     def __init__(self, source: BinaryIO, size: int):
         self._source = source
