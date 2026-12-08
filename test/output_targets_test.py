@@ -490,10 +490,10 @@ def test_malformed_manifest_line_is_refused(staging_directory, line):
 
 def test_uploads_stop_once_the_job_is_cancelled(staging_directory):
     _stage(staging_directory, {"a.dat": b"first", "b.dat": b"second"})
-    answers = iter([False, False, True])  # before asking for targets, before each upload
     galaxy = FakeGalaxy()
     with _serve(galaxy) as server:
-        upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), lambda: next(answers))
+        # Cancelled once the first output has landed.
+        upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), lambda: bool(galaxy.objects))
     assert galaxy.objects == {"0": b"first"}
 
 
