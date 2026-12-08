@@ -20,6 +20,10 @@ from urllib.parse import (
 
 import requests
 
+from .redact import (
+    requests_errors_without_queries,
+    without_query,
+)
 from .transient import is_transient_http_error
 
 log = logging.getLogger(__name__)
@@ -50,7 +54,7 @@ class TusUploadError(requests.HTTPError):
 
 def tus_upload_file(url: str, path: str) -> None:
     tus_url = find_tus_endpoint(url)
-    with requests.Session() as session:
+    with requests_errors_without_queries(url, tus_url), requests.Session() as session:
         upload_session_url = _tus_upload(
             session, tus_url, path, PULSAR_TUS_CHUNK_SIZE, PULSAR_TUS_RETRIES, PULSAR_TUS_RETRY_DELAY, PULSAR_TUS_TIMEOUT
         )
@@ -79,7 +83,7 @@ def _tus_upload(
     location = response.headers.get("Location")
     if not response.ok or location is None:
         raise TusUploadError(
-            f"Failed to create tus upload at {tus_url}: status {response.status_code}, {response.text[:500]}", response=response
+            f"Failed to create tus upload at {without_query(tus_url)}: status {response.status_code}, {response.text[:500]}", response=response
         )
     upload_url = urljoin(tus_url, location)
 
@@ -89,21 +93,22 @@ def _tus_upload(
     with open(path, "rb") as f:
         while offset < size:
             try:
-                if resync:
-                    # Resume from what the server has, which may be more or less than we sent.
-                    response = session.head(upload_url, headers=TUS_HEADERS, timeout=timeout)
-                    offset = _upload_offset(response, upload_url, -1, size)
-                    resync = False
-                else:
-                    offset = _upload_chunk(session, upload_url, f, offset, size, chunk_size, timeout)
-                    failures = 0
+                with requests_errors_without_queries(upload_url):
+                    if resync:
+                        # Resume from what the server has, which may be more or less than we sent.
+                        response = session.head(upload_url, headers=TUS_HEADERS, timeout=timeout)
+                        offset = _upload_offset(response, upload_url, -1, size)
+                        resync = False
+                    else:
+                        offset = _upload_chunk(session, upload_url, f, offset, size, chunk_size, timeout)
+                        failures = 0
             except requests.RequestException as e:
                 if failures >= retries or not _is_retryable(e):
                     raise
                 failures += 1
                 log.warning(
                     "tus upload of %s to %s failed at offset %d (%s), retry %d of %d in %s s",
-                    path, upload_url, offset, e, failures, retries, retry_delay,
+                    path, without_query(upload_url), offset, e, failures, retries, retry_delay,
                 )
                 time.sleep(retry_delay)
                 resync = True
@@ -137,13 +142,13 @@ def _upload_offset(response: requests.Response, upload_url: str, after: int, siz
     """Return the response's ``Upload-Offset``, which must be in ``(after, size]``."""
     if not response.ok:
         raise TusUploadError(
-            f"{response.request.method} {upload_url} failed: status {response.status_code}, {response.text[:500]}",
+            f"{response.request.method} {without_query(upload_url)} failed: status {response.status_code}, {response.text[:500]}",
             response=response,
         )
     new_offset = response.headers.get("Upload-Offset")
     if new_offset is None or not re.fullmatch("[0-9]+", new_offset) or not after < int(new_offset) <= size:
         raise TusUploadError(
-            f"tus server at {upload_url} returned Upload-Offset {new_offset!r}, expected above {after} and at most {size}",
+            f"tus server at {without_query(upload_url)} returned Upload-Offset {new_offset!r}, expected above {after} and at most {size}",
             response=response,
         )
     return int(new_offset)
