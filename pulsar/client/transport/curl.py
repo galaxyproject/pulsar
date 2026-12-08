@@ -101,8 +101,6 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
     Sends an exact Content-Length, as presigned object store uploads require, and
     returns the response headers (lower-cased names), e.g. a part's ETag.
     """
-    if not os.path.exists(path):
-        raise FileNotFoundError(NO_SUCH_FILE_MESSAGE % (path, url))
     if size is None:
         size = os.path.getsize(path) - offset
     response_headers: Dict[str, str] = {}
@@ -114,17 +112,10 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
 
     with open(path, "rb") as source, _curl_object_for_url(url) as c:
         source.seek(offset)
-        remaining = [size]
-
-        def read(length: int) -> bytes:
-            data = source.read(min(length, remaining[0]))
-            remaining[0] -= len(data)
-            return data
-
         # Targets come from Galaxy's answer: never let one write to file:// or another scheme.
         c.setopt(c.PROTOCOLS, pycurl.PROTO_HTTP | pycurl.PROTO_HTTPS)
         c.setopt(c.UPLOAD, 1)
-        c.setopt(c.READFUNCTION, read)
+        c.setopt(c.READFUNCTION, requests_transport.FileRange(source, size).read)
         c.setopt(c.INFILESIZE_LARGE, size)
         # No "Expect: 100-continue": not every server or proxy in front of Galaxy answers it.
         c.setopt(c.HTTPHEADER, [f"{name}: {value}" for name, value in (headers or {}).items()] + ["Expect:"])
