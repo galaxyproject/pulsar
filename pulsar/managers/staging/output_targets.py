@@ -74,8 +74,13 @@ def upload_outputs(
     if os.path.islink(staging_directory):
         raise OutputStagingError("The object store staging directory is a symlink.")
     manifest_path = os.path.join(staging_directory, MANIFEST_NAME)
-    if not os.path.exists(manifest_path):
+    try:
+        manifest_mode = os.lstat(manifest_path).st_mode
+    except FileNotFoundError:
         return
+    if not stat.S_ISREG(manifest_mode):
+        # A symlink could make Pulsar read and forward any file it can; a FIFO would block it.
+        raise OutputStagingError("The output manifest is not a regular file.")
     staged = _read_manifest(staging_directory, manifest_path)
     if not staged or was_cancelled():
         return
@@ -96,7 +101,8 @@ def upload_outputs(
 
 def _read_manifest(staging_directory: str, manifest_path: str) -> List[StagedFile]:
     staged = []
-    with open(manifest_path) as manifest:
+    # O_NOFOLLOW: the job may have swapped in a symlink since the check above.
+    with os.fdopen(os.open(manifest_path, os.O_RDONLY | os.O_NOFOLLOW)) as manifest:
         for number, line in enumerate(manifest, start=1):
             try:
                 record = json.loads(line)

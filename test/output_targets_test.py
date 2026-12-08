@@ -450,6 +450,31 @@ def test_staging_directory_that_is_a_symlink_is_refused(staging_directory):
         assert galaxy.targets_requests == []
 
 
+def _symlinked_manifest(staging_directory, outside):
+    with open(os.path.join(outside, "records.jsonl"), "w") as f:
+        f.write(json.dumps({"kind": "dataset", "path": "ok.dat", "secret": "from outside"}) + "\n")
+    os.symlink(os.path.join(outside, "records.jsonl"), os.path.join(staging_directory, MANIFEST_NAME))
+
+
+def _fifo_manifest(staging_directory, outside):
+    os.mkfifo(os.path.join(staging_directory, MANIFEST_NAME))
+
+
+@pytest.mark.parametrize("make_manifest", [_symlinked_manifest, _fifo_manifest], ids=["symlink", "fifo"])
+def test_manifest_that_is_not_a_regular_file_is_refused(staging_directory, make_manifest):
+    # Pulsar would read (and send Galaxy) a file the job points it at, or block on a FIFO.
+    with temp_directory() as outside:
+        os.makedirs(staging_directory)
+        with open(os.path.join(staging_directory, "ok.dat"), "wb") as f:
+            f.write(b"fine")
+        make_manifest(staging_directory, outside)
+        galaxy = FakeGalaxy()
+        with _serve(galaxy) as server:
+            with pytest.raises(OutputStagingError):
+                upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+        assert galaxy.targets_requests == []
+
+
 @pytest.mark.parametrize(
     "line", ["not json", '{"kind": "dataset"}', '["a.dat"]', ""], ids=["not_json", "no_path", "not_an_object", "blank"]
 )
