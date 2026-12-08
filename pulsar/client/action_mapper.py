@@ -37,6 +37,7 @@ from .transport import (
     scp_get_file,
     scp_post_file,
 )
+from .transport.redact import without_query
 from .transport.tus import (
     tus_upload_file,
 )
@@ -377,6 +378,9 @@ class BaseAction:
         for key, value in as_dict.items():
             if key == "source":
                 continue
+            if key == "url" and value:
+                # Staging logs this description, and the query holds credentials.
+                value = without_query(value)
             if first:
                 first = False
             else:
