@@ -17,6 +17,13 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
+# Seconds to wait to connect, and for an upload to make progress (bytes sent or the
+# answer after the body), in ``put_file``. Without them a server or proxy that accepts
+# the connection and then stalls blocks postprocessing indefinitely, and the retry
+# never gets to run. Not an overall limit, so a long upload of a large file still works.
+PUT_CONNECT_TIMEOUT = 30
+PUT_STALL_TIMEOUT = 300
+
 
 def post_file(url, path):
     with requests_errors_without_queries(url), open(path, "rb") as f:
@@ -68,7 +75,9 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
     with open(path, "rb") as source:
         source.seek(offset)
         body = _FileRange(source, size)
-        with requests.put(url, data=body, headers=headers or {}) as response:
+        with requests.put(
+            url, data=body, headers=headers or {}, timeout=(PUT_CONNECT_TIMEOUT, PUT_STALL_TIMEOUT)
+        ) as response:
             response.raise_for_status()
             return {name.lower(): value for name, value in response.headers.items()}
 

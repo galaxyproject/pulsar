@@ -40,6 +40,7 @@ from .test_utils import (
     files_server,
     put_file_implementations,
     server_for_test_app,
+    silent_server,
     skip_unless_module,
     temp_directory,
 )
@@ -823,3 +824,15 @@ def test_put_file_raises_with_the_status_of_a_refused_upload(tmp_path, put_file)
 def test_put_file_missing_file_raises_file_not_found(put_file):
     with pytest.raises(FileNotFoundError):
         put_file("http://galaxy.test/objects/1", "/does/not/exist")
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_times_out_when_the_server_stalls(tmp_path, put_file):
+    """A server that accepts the upload and never answers must not block postprocessing forever."""
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    with silent_server() as url:
+        with mock.patch.object(requests_transport, "PUT_STALL_TIMEOUT", 1):
+            with pytest.raises(Exception) as exc_info:
+                put_file(url, str(source))
+    assert is_transient_http_error(exc_info.value)
