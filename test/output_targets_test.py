@@ -593,8 +593,8 @@ def test_every_target_is_checked_before_anything_is_uploaded(staging_directory, 
     assert galaxy.objects == {}
 
 
-def _job_directory(root: str, targets_url: Optional[str]) -> JobDirectory:
-    """A job launched with remote extended metadata: Galaxy expects no output files back."""
+def _job_directory(root: str, targets_url: Optional[str], output_files: Optional[List[str]] = None) -> JobDirectory:
+    """A job launched with remote extended metadata: Galaxy expects no output files back but ``output_files``."""
     job_directory = JobDirectory(root, "1")
     job_directory.setup()
     client_directory = os.path.join(root, "galaxy")
@@ -605,7 +605,7 @@ def _job_directory(root: str, targets_url: Optional[str]) -> JobDirectory:
             "working_directory": os.path.join(client_directory, "working"),
             "metadata_directory": os.path.join(client_directory, "metadata"),
             "job_directory": client_directory,
-            "output_files": [],
+            "output_files": output_files or [],
         },
     }
     if targets_url:
@@ -623,13 +623,18 @@ def test_postprocess_uploads_outputs_when_galaxy_issued_a_targets_url():
     assert galaxy.objects == {"0": b"output"}
 
 
-def test_postprocess_reports_failure_when_outputs_cannot_be_uploaded():
+def test_postprocess_reports_failure_when_outputs_cannot_be_uploaded_and_still_collects_the_others():
     galaxy = FakeGalaxy(failing_puts=5, put_status="403 Forbidden")
     with temp_directory() as root, _serve(galaxy) as server:
-        job_directory = _job_directory(root, f"{server.application_url}/targets")
+        collected = os.path.join(root, "galaxy", "outputs", "regular.dat")
+        job_directory = _job_directory(root, f"{server.application_url}/targets", output_files=[collected])
+        with open(job_directory.calculate_path("regular.dat", "output"), "wb") as f:
+            f.write(b"regular output")
         _stage(job_directory.object_store_staging_directory(), {"a.dat": b"output"})
         with pytest.raises(StagingFailure, match="Failed to transfer outputs"):
             postprocess(job_directory, _executor(), _never_cancelled)
+        with open(collected, "rb") as f:
+            assert f.read() == b"regular output"
 
 
 def test_postprocess_metrics_count_the_outputs_uploaded_to_targets():
