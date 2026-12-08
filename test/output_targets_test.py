@@ -353,8 +353,9 @@ def test_failed_upload_raises_once_retries_are_exhausted(staging_directory):
     _stage(staging_directory, {"a.dat": b"lost"})
     galaxy = FakeGalaxy(failing_puts=5)
     with _serve(galaxy) as server:
-        with pytest.raises(Exception):
+        with pytest.raises(Exception) as exc_info:
             upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(max_retries=1), _never_cancelled)
+    assert http_status_code(exc_info.value) == 502
     assert galaxy.objects == {}
 
 
@@ -655,5 +656,7 @@ def test_postprocess_metrics_count_the_outputs_uploaded_to_targets():
 def test_postprocess_leaves_staged_files_alone_without_a_targets_url():
     with temp_directory() as root:
         job_directory = _job_directory(root, None)
-        _stage(job_directory.object_store_staging_directory(), {"a.dat": b"output"})
+        staging_directory = job_directory.object_store_staging_directory()
+        _stage(staging_directory, {"a.dat": b"output"})
         postprocess(job_directory, _executor(), _never_cancelled)
+        assert sorted(os.listdir(staging_directory)) == ["a.dat", MANIFEST_NAME]
