@@ -226,15 +226,13 @@ def test_galaxy_is_asked_for_targets_once_with_each_records_fields_and_size(stag
     ]
 
 
-def test_put_sends_the_targets_headers_and_a_content_length(staging_directory):
-    # Presigned object store PUTs need an exact length and refuse chunked uploads.
+def test_put_target_headers_are_sent(staging_directory):
+    # The exact Content-Length presigned PUTs need is checked per transport in client_transport_test.
     _stage(staging_directory, {"a.dat": b"12345"})
     galaxy = FakeGalaxy()
     with _serve(galaxy) as server:
         upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
     (put,) = galaxy.put_environs
-    assert put["CONTENT_LENGTH"] == "5"
-    assert "HTTP_TRANSFER_ENCODING" not in put
     assert put["HTTP_X_AMZ_META_KEY"] == "0"
 
 
