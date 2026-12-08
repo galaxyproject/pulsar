@@ -878,3 +878,15 @@ def test_put_file_refuses_a_non_http_url(tmp_path, put_file):
     with pytest.raises(Exception):
         put_file(destination.as_uri(), str(source))
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_sends_a_header_with_an_empty_value(tmp_path, put_file):
+    # A signed upload fails if a header it signed, even an empty one, is missing.
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    app = _RecordingPutApp()
+    with server_for_test_app(TestApp(app)) as server:
+        put_file(server.application_url, str(source), headers={"x-amz-meta-test": ""})
+    (request,) = app.requests
+    assert request["custom"] == ""
