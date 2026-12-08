@@ -525,6 +525,49 @@ def test_unknown_target_type_is_refused(staging_directory):
             upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
 
 
+def _part(number, offset, size):
+    return {"part_number": number, "offset": offset, "size": size, "url": f"http://unused.example/objects/1?part={number}"}
+
+
+@pytest.mark.parametrize(
+    "bad_target",
+    [
+        {"type": "put"},
+        {"type": "multipart", "parts": [_part(1, 0, 2)]},
+        {"type": "multipart", "parts": "no", "complete_url": "http://unused.example/complete/1"},
+        {"type": "multipart", "parts": [{"part_number": 1, "offset": 0, "size": 2}], "complete_url": "http://unused.example/complete/1"},
+        {"type": "multipart", "parts": [{**_part(1, 0, 2), "part_number": None}], "complete_url": "http://unused.example/complete/1"},
+        {"type": "multipart", "parts": [_part(1, 0, 1), _part(1, 1, 1)], "complete_url": "http://unused.example/complete/1"},
+        {"type": "multipart", "parts": [], "complete_url": "http://unused.example/complete/1"},
+        {
+            "type": "multipart",
+            "parts": [_part(1, 0, 2)],
+            "complete_url": "http://unused.example/complete/1",
+            "max_concurrency": 0,
+        },
+    ],
+    ids=[
+        "put_without_url",
+        "no_complete_url",
+        "parts_not_a_list",
+        "part_without_url",
+        "part_without_number",
+        "repeated_part_number",
+        "no_parts_for_a_non_empty_output",
+        "invalid_max_concurrency",
+    ],
+)
+def test_every_target_is_checked_before_anything_is_uploaded(staging_directory, bad_target):
+    # A bad second target must not leave the first output uploaded, nor fail with a bare KeyError.
+    _stage(staging_directory, {"a.dat": b"x", "b.dat": b"yy"})
+    galaxy = FakeGalaxy()
+    with _serve(galaxy) as server:
+        galaxy.targets_override = [{"type": "put", "url": f"{server.application_url}/objects/0"}, bad_target]
+        with pytest.raises(OutputStagingError):
+            upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+    assert galaxy.objects == {}
+
+
 def _job_directory(root: str, targets_url: Optional[str]) -> JobDirectory:
     """A job launched with remote extended metadata: Galaxy expects no output files back."""
     job_directory = JobDirectory(root, "1")

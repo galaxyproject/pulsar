@@ -139,21 +139,43 @@ def _request_targets(targets_url: str, files: List[Dict[str, Any]]) -> Any:
 
 
 def _validate_target(target: Any, size: int) -> None:
+    """Check that ``target`` has every field ``_upload`` reads, so a bad one fails before any upload."""
     target_type = target.get("type") if isinstance(target, dict) else None
     if target_type == "put":
+        _require_string(target, "url")
         return
     if target_type != "multipart":
         raise OutputStagingError(f"Galaxy issued an unknown output target type: {target_type!r}")
     max_concurrency = target.get("max_concurrency", 1)
-    if type(max_concurrency) is not int or max_concurrency < 1:
+    if not _is_int(max_concurrency) or max_concurrency < 1:
         raise OutputStagingError(f"Galaxy issued an invalid max_concurrency for a multipart target: {max_concurrency!r}")
+    _require_string(target, "complete_url")
+    parts = target.get("parts")
+    # An empty output has no parts; the coverage check below refuses an empty list for any other.
+    if not isinstance(parts, list) or not all(isinstance(part, dict) for part in parts):
+        raise OutputStagingError("A multipart output target has no list of parts.")
+    for part in parts:
+        _require_string(part, "url")
+        if not all(_is_int(part.get(field)) for field in ("part_number", "offset", "size")):
+            raise OutputStagingError("A part of a multipart output target lacks an integer part_number, offset or size.")
+    if len({part["part_number"] for part in parts}) != len(parts):
+        raise OutputStagingError("The parts of a multipart output target repeat a part number.")
     covered = 0
-    for part in sorted(target["parts"], key=lambda part: part["offset"]):
+    for part in sorted(parts, key=lambda part: part["offset"]):
         if part["offset"] != covered or part["size"] <= 0:
             raise OutputStagingError("The parts of a multipart output target overlap or leave gaps.")
         covered += part["size"]
     if covered != size:
         raise OutputStagingError("The parts of a multipart output target do not cover the output.")
+
+
+def _require_string(target: Dict[str, Any], field: str) -> None:
+    if not isinstance(target.get(field), str):
+        raise OutputStagingError(f"An output target has no {field}.")
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _upload(
