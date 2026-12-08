@@ -118,7 +118,7 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
         c.setopt(c.READFUNCTION, requests_transport.FileRange(source, size).read)
         c.setopt(c.INFILESIZE_LARGE, size)
         # No "Expect: 100-continue": not every server or proxy in front of Galaxy answers it.
-        c.setopt(c.HTTPHEADER, [f"{name}: {value}" for name, value in (headers or {}).items()] + ["Expect:"])
+        c.setopt(c.HTTPHEADER, [_header_line(name, value) for name, value in (headers or {}).items()] + ["Expect:"])
         c.setopt(c.HEADERFUNCTION, record_header)
         c.setopt(c.WRITEFUNCTION, lambda data: None)
         c.setopt(c.CONNECTTIMEOUT, requests_transport.PUT_CONNECT_TIMEOUT)
@@ -134,6 +134,11 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
                 transport_message=PUT_FAILED_MESSAGE % (url, status_code),
             )
     return response_headers
+
+
+def _header_line(name: str, value: str) -> str:
+    # libcurl drops a header written "Name:"; "Name;" sends it with an empty value.
+    return f"{name}: {value}" if value else f"{name};"
 
 
 def get_size(url) -> int:
