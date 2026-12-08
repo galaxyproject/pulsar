@@ -2,6 +2,7 @@
 
 import configparser
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -36,6 +37,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    List,
     Optional,
     TypeVar,
 )
@@ -343,6 +345,30 @@ def server_for_test_app(test_app, host=None, port=None):
     # to help (async loop length in code is .5 so this maybe makes some sense?)
     if "TEST_WEBAPP_POST_SHUTDOWN_SLEEP" in environ:
         time.sleep(int(environ.get("TEST_WEBAPP_POST_SHUTDOWN_SLEEP")))
+
+
+@contextmanager
+def silent_server():
+    """The URL of a server that accepts connections and never reads or answers."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    accepted: List[socket.socket] = []
+
+    def accept():
+        try:
+            while True:
+                accepted.append(listener.accept()[0])
+        except OSError:
+            pass
+
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        listener.close()
+        for connection in accepted:
+            connection.close()
 
 
 @contextmanager

@@ -17,6 +17,7 @@ from typing import (
 from urllib.parse import parse_qs
 
 import pytest
+import requests
 from webtest import TestApp
 
 from pulsar.managers.base import JobDirectory
@@ -36,6 +37,7 @@ from pulsar.managers.util.retry import RetryActionExecutor
 from .test_utils import (
     put_file_implementations,
     server_for_test_app,
+    silent_server,
     temp_directory,
 )
 
@@ -349,6 +351,15 @@ def test_failed_upload_raises_once_retries_are_exhausted(staging_directory):
         with pytest.raises(Exception):
             upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(max_retries=1), _never_cancelled)
     assert galaxy.objects == {}
+
+
+def test_targets_request_times_out_when_galaxy_stalls(staging_directory, monkeypatch):
+    # A stalled request has to fail (and be retried) rather than hold the postprocessing slot forever.
+    monkeypatch.setattr(output_targets, "GALAXY_REQUEST_TIMEOUT", (1, 1))
+    _stage(staging_directory, {"a.dat": b"x"})
+    with silent_server() as url:
+        with pytest.raises(requests.Timeout):
+            upload_outputs(staging_directory, f"{url}/targets", _executor(), _never_cancelled)
 
 
 def test_nothing_is_uploaded_without_a_manifest(staging_directory):

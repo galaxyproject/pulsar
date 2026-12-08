@@ -17,6 +17,7 @@ try:
 except ImportError:
     curl_available = False
 
+from . import requests as requests_transport
 from .redact import (
     requests_errors_without_queries,
     without_query,
@@ -127,6 +128,10 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
         c.setopt(c.HTTPHEADER, [f"{name}: {value}" for name, value in (headers or {}).items()] + ["Expect:"])
         c.setopt(c.HEADERFUNCTION, record_header)
         c.setopt(c.WRITEFUNCTION, lambda data: None)
+        c.setopt(c.CONNECTTIMEOUT, requests_transport.PUT_CONNECT_TIMEOUT)
+        # Abort a transfer that moves no bytes in either direction for this long.
+        c.setopt(c.LOW_SPEED_LIMIT, 1)
+        c.setopt(c.LOW_SPEED_TIME, requests_transport.PUT_STALL_TIMEOUT)
         _perform(c)
         status_code = int(c.getinfo(HTTP_CODE))
         if not 200 <= status_code < 300:
