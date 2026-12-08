@@ -153,6 +153,7 @@ class FakeGalaxy:
                 "url": f"{base}objects/{key}?part={number}",
                 "offset": offset,
                 "size": min(self.part_size, size - offset),
+                "headers": {"x-amz-meta-part": str(number)},
             })
         target: Dict[str, Any] = {"type": "multipart", "parts": parts, "complete_url": f"{base}complete/{key}"}
         if self.max_concurrency is not None:
@@ -244,6 +245,7 @@ def test_multipart_target_uploads_each_part_and_completes_with_their_etags(stagi
     with _serve(galaxy) as server:
         upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
     assert galaxy.parts["0"] == {1: b"0123", 2: b"4567", 3: b"89"}
+    assert [put["HTTP_X_AMZ_META_PART"] for put in galaxy.put_environs] == ["1", "2", "3"]
     assert galaxy.completions["0"] == [
         {"part_number": 1, "etag": '"etag-0-1"'},
         {"part_number": 2, "etag": '"etag-0-2"'},
