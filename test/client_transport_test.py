@@ -868,3 +868,13 @@ def test_put_file_fails_on_a_redirect(tmp_path, put_file, status):
             put_file(f"{server.application_url}/upload", str(source))
     assert http_status_code(exc_info.value) == int(status.split()[0])
     assert app.requests == [("PUT", "/upload")]
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_refuses_a_non_http_url(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    destination = tmp_path / "written_by_put_file"
+    with pytest.raises(Exception):
+        put_file(destination.as_uri(), str(source))
+    assert not destination.exists()
