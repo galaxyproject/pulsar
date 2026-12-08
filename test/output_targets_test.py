@@ -20,6 +20,7 @@ import pytest
 import requests
 from webtest import TestApp
 
+from pulsar.client.transport.transient import http_status_code
 from pulsar.managers.base import JobDirectory
 from pulsar.managers.staging import output_targets
 from pulsar.managers.staging.failure import StagingFailure
@@ -91,6 +92,8 @@ class FakeGalaxy:
         if not path.startswith(self.prefix):
             return _respond(start_response, "404 Not Found", b"")
         path = path[len(self.prefix):]
+        if path == "/redirect":
+            return _respond(start_response, "302 Found", b"", headers=[("Location", "/targets")])
         if method == "POST" and path == "/targets":
             request = json.loads(body)
             self.targets_requests.append(request)
@@ -360,6 +363,16 @@ def test_targets_request_times_out_when_galaxy_stalls(staging_directory, monkeyp
     with silent_server() as url:
         with pytest.raises(requests.Timeout):
             upload_outputs(staging_directory, f"{url}/targets", _executor(), _never_cancelled)
+
+
+def test_targets_request_answered_with_a_redirect_fails(staging_directory):
+    _stage(staging_directory, {"a.dat": b"x"})
+    galaxy = FakeGalaxy()
+    with _serve(galaxy) as server:
+        with pytest.raises(requests.HTTPError) as exc_info:
+            upload_outputs(staging_directory, f"{server.application_url}/redirect", _executor(), _never_cancelled)
+    assert http_status_code(exc_info.value) == 302
+    assert galaxy.targets_requests == []
 
 
 def test_nothing_is_uploaded_without_a_manifest(staging_directory):

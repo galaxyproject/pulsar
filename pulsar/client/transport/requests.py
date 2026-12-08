@@ -75,11 +75,24 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
     with open(path, "rb") as source:
         source.seek(offset)
         body = _FileRange(source, size)
+        # Not following redirects, as the curl transport doesn't: the body can't be
+        # sent again, and a redirect to a page answering 2xx would pass for success.
         with requests.put(
-            url, data=body, headers=headers or {}, timeout=(PUT_CONNECT_TIMEOUT, PUT_STALL_TIMEOUT)
+            url,
+            data=body,
+            headers=headers or {},
+            timeout=(PUT_CONNECT_TIMEOUT, PUT_STALL_TIMEOUT),
+            allow_redirects=False,
         ) as response:
-            response.raise_for_status()
+            raise_unless_success(response)
             return {name.lower(): value for name, value in response.headers.items()}
+
+
+def raise_unless_success(response: requests.Response) -> None:
+    """Raise ``HTTPError`` for any answer outside 2xx; ``raise_for_status`` lets 3xx through."""
+    response.raise_for_status()
+    if not 200 <= response.status_code < 300:
+        raise requests.HTTPError(f"{response.status_code} answer, expected 2xx, for url: {response.url}", response=response)
 
 
 class _FileRange:

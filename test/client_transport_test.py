@@ -836,3 +836,35 @@ def test_put_file_times_out_when_the_server_stalls(tmp_path, put_file):
             with pytest.raises(Exception) as exc_info:
                 put_file(url, str(source))
     assert is_transient_http_error(exc_info.value)
+
+
+class _RedirectingApp:
+    """Redirects the first request to a page that answers 200, as a login proxy might."""
+
+    def __init__(self, status):
+        self.status = status
+        self.requests = []
+
+    def __call__(self, environ, start_response):
+        length = environ.get("CONTENT_LENGTH")
+        environ["wsgi.input"].read(int(length)) if length else b""
+        self.requests.append((environ["REQUEST_METHOD"], environ["PATH_INFO"]))
+        if environ["PATH_INFO"] == "/login":
+            start_response("200 OK", [("Content-Length", "0")])
+        else:
+            start_response(self.status, [("Location", "/login"), ("Content-Length", "0")])
+        return [b""]
+
+
+@pytest.mark.parametrize("status", ["302 Found", "307 Temporary Redirect"])
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_fails_on_a_redirect(tmp_path, put_file, status):
+    # Following it would send no body (or hang), and a 2xx after it would pass for a finished upload.
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    app = _RedirectingApp(status)
+    with server_for_test_app(TestApp(app)) as server:
+        with pytest.raises(Exception) as exc_info:
+            put_file(f"{server.application_url}/upload", str(source))
+    assert http_status_code(exc_info.value) == int(status.split()[0])
+    assert app.requests == [("PUT", "/upload")]
