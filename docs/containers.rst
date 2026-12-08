@@ -112,15 +112,29 @@ creates a fresh directory there with ``mktemp -d`` (``cvmfsexec-XXXXXX``, mode
 ``$TMPDIR`` is often not node-local inside a Pulsar job: Pulsar's job script
 sets it to ``<job directory>/tmp`` when the node sets none of ``TMPDIR``,
 ``TMP`` or ``TEMP``, and Galaxy destinations commonly set ``TMPDIR`` to the
-job's temporary directory as well. Prefer a variable only the scheduler or site
-sets, or a fixed node-local path, and check the ``cvmfsexec: launcher in`` line
-in the job's stderr:
+job's temporary directory as well.
+
+Prefer a per-job scratch directory that the scheduler creates on local disk
+and removes after the job, such as the private ``/tmp`` of Slurm's
+``job_container/tmpfs`` plugin, HTCondor's ``$_CONDOR_SCRATCH_DIR``, or a
+site variable such as RWTH's ``$TMPSESS``. The scheduler then removes the
+launcher copy and its cache however the job ends.
+
+A fixed node-local path such as ``/local/scratch`` also works, but a job that
+is killed with SIGKILL (after the scheduler's grace period, by the OOM killer,
+or when the node fails) cannot run its cleanup. Its ``cvmfsexec-XXXXXX``
+directory, cache included, then stays behind, so clean such a path with a
+node-level rule (for example ``systemd-tmpfiles``) or a scheduler epilog.
+
+Check the ``cvmfsexec: launcher in`` line in the job's stderr to see where the
+launcher ran:
 
 .. code-block:: yaml
 
    cvmfsexec:
      mode: namespace
      path: /path/to/cvmfsexec
+     # Better: a per-job directory the scheduler sets, see above.
      launcher_dir: /local/scratch
      repositories:
        - data.galaxyproject.org
