@@ -8,14 +8,15 @@ from contextlib import contextmanager
 from typing import (
     Iterator,
     List,
+    Set,
 )
 
 import requests
 
 
 def without_query(url: str) -> str:
-    """``url`` as logs and error messages show it: without its query."""
-    return url.split("?", 1)[0]
+    """``url`` as logs and error messages show it: without its query (or fragment)."""
+    return url.split("?", 1)[0].split("#", 1)[0]
 
 
 @contextmanager
@@ -33,13 +34,17 @@ def requests_errors_without_queries(*urls: str) -> Iterator[None]:
         yield
     except requests.RequestException as e:
         message = str(e)
-        for url in [*urls, *_urls_of(e)]:
-            query = url.partition("?")[2]
-            if query:
-                message = message.replace(f"?{query}", "")
+        # Longest first: a query that starts another one would otherwise leave that one's tail.
+        for query in sorted(_queries(*urls, *_urls_of(e)), key=len, reverse=True):
+            message = message.replace(f"?{query}", "")
         e.args = (message,)
         raise e from None
 
 
 def _urls_of(e: requests.RequestException) -> List[str]:
     return [r.url for r in (e.request, e.response) if r is not None and r.url]
+
+
+def _queries(*urls: str) -> Set[str]:
+    # Without the fragment, which requests does not send, so its errors never show it.
+    return {query for query in (url.partition("?")[2].partition("#")[0] for url in urls) if query}

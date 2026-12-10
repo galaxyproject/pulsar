@@ -496,14 +496,19 @@ def _http_error(status_code):
     return requests.HTTPError(response=response)
 
 
-def test_collect_output_tolerates_403_without_failing_job():
+def test_collect_output_tolerates_403_without_failing_job(caplog):
     """A 403 means Galaxy authoritatively refused the upload (e.g. the output
     dataset was purged mid-job). Even for a normally-fatal output type this
     must not fail the job — _collect_output returns without raising, so the
     exception tracker records no failure."""
     rc = _results_collector_with_failing_collect(_http_error(403))
-    action = SimpleNamespace(url="http://galaxy.test/api/jobs/1/files?path=/x&file_type=output")
+    action = SimpleNamespace(url="http://galaxy.test/api/jobs/1/files?path=/x&file_type=output&job_key=jobkeysecret")
     assert rc._collect_output("output", action, "out1") is False
+    # The warning names where the output was going, but not the job key in its query.
+    warning = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning) == 1
+    assert "http://galaxy.test/api/jobs/1/files" in warning[0]
+    assert "jobkeysecret" not in warning[0]
 
 
 def test_collect_output_reraises_non_403_for_fatal_output_type():

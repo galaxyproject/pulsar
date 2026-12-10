@@ -443,12 +443,37 @@ def test_requests_http_error_names_the_url_but_not_its_query(tmp_path, transfer)
     _assert_names_the_url_but_not_its_query(_shown(raised), server.application_url)
 
 
-def test_requests_connection_error_names_the_url_but_not_its_query(tmp_path):
+@pytest.mark.parametrize("fragment", ["", "#fragment"], ids=["plain", "with-fragment"])
+def test_requests_connection_error_names_the_url_but_not_its_query(tmp_path, fragment):
+    # requests sends no fragment, so its error shows the query without one.
     url = _url_nothing_listens_on()
     with pytest.raises(requests_module.ConnectionError) as raised:
-        requests_get_file(url + CREDENTIALS_QUERY, str(tmp_path / "out"))
+        requests_get_file(url + CREDENTIALS_QUERY + fragment, str(tmp_path / "out"))
     assert is_transient_http_error(raised.value)
     _assert_names_the_url_but_not_its_query(_shown(raised), "/api/jobs/1/files")
+
+
+class _SigningRedirectApp:
+    """WSGI app that redirects to its URL with a signature added to the query, then refuses that."""
+
+    def __call__(self, environ, start_response):
+        query = environ["QUERY_STRING"]
+        if "X-Amz-Signature" in query:
+            start_response("403 Forbidden", [("Content-Length", "0")])
+        else:
+            start_response("302 Found", [("Location", f"/?{query}&X-Amz-Signature=presignedsignature"), ("Content-Length", "0")])
+        return [b""]
+
+
+def test_requests_error_after_redirect_to_a_longer_query_names_neither_query(tmp_path):
+    # The query redirected to starts with the one asked for: removing the shorter one first
+    # would leave the signature behind.
+    query = "?path=/data/input.dat&job_key=jobkeysecret"
+    with server_for_test_app(TestApp(_SigningRedirectApp())) as server:
+        with pytest.raises(requests_module.HTTPError) as raised:
+            requests_get_file(server.application_url + query, str(tmp_path / "out"))
+    assert raised.value.response.status_code == 403
+    _assert_names_the_url_but_not_its_query(_shown(raised), server.application_url)
 
 
 def test_urllib_status_code():

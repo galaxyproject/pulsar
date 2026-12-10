@@ -57,7 +57,8 @@ class _TusHandler(BaseHTTPRequestHandler):
                 "length": int(self.headers["Upload-Length"]),
                 "data": b"",
             }
-            self._respond(201, {"Location": f"{TUS_PATH}/{upload_id}", "Tus-Resumable": "1.0.0"})
+            location = state["location"] or f"{TUS_PATH}/{{upload_id}}"
+            self._respond(201, {"Location": location.format(upload_id=upload_id), "Tus-Resumable": "1.0.0"})
         elif state["complete_status"] != 200:
             self._respond(state["complete_status"])
         else:
@@ -98,7 +99,9 @@ class _TusHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _tus_server(patch_response=None, patch_failures=(), head_failures=(), create_status=201, complete_status=200):
+def _tus_server(
+    patch_response=None, patch_failures=(), head_failures=(), create_status=201, complete_status=200, location=None
+):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _TusHandler)
     server.daemon_threads = True
     state = {
@@ -110,6 +113,7 @@ def _tus_server(patch_response=None, patch_failures=(), head_failures=(), create
         "head_failures": list(head_failures),
         "create_status": create_status,
         "complete_status": complete_status,
+        "location": location,
     }
     server.state = state  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -276,12 +280,16 @@ def test_tus_upload_http_error_leaves_out_the_url_query(tmp_path, create_status,
     assert "job_key" not in _shown(raised)
 
 
+def _url_nothing_listens_on():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
 def test_tus_upload_connection_error_leaves_out_the_url_query(tmp_path):
     path = tmp_path / "out.dat"
     path.write_bytes(b"123456")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{s.getsockname()[1]}/api/jobs/1/files?job_key=k&path=/out.dat"
+    url = f"{_url_nothing_listens_on()}/api/jobs/1/files?job_key=k&path=/out.dat"
 
     with pytest.raises(requests.ConnectionError) as raised:
         tus.tus_upload_file(url, str(path))
@@ -289,3 +297,21 @@ def test_tus_upload_connection_error_leaves_out_the_url_query(tmp_path):
     shown = _shown(raised)
     assert "/api/job_files/resumable_upload" in shown
     assert "job_key" not in shown
+
+
+def test_tus_upload_retries_leave_out_the_upload_url_query(tmp_path, monkeypatch, caplog):
+    # The upload URL comes from the server's Location, which may carry a signature of its own.
+    # Here it points where nothing listens, as after Galaxy restarts mid-upload.
+    monkeypatch.setattr(tus, "PULSAR_TUS_RETRIES", 1)
+    path = tmp_path / "out.dat"
+    path.write_bytes(b"123456")
+    location = f"{_url_nothing_listens_on()}{TUS_PATH}/{{upload_id}}?sig=locationsecret"
+
+    with _tus_server(location=location) as (url, state), pytest.raises(requests.ConnectionError) as raised:
+        tus.tus_upload_file(url, str(path))
+
+    retries = [record for record in caplog.records if record.name == tus.__name__]
+    assert len(retries) == 1
+    assert f"{TUS_PATH}/upload0" in retries[0].getMessage()
+    assert "locationsecret" not in retries[0].getMessage()
+    assert "locationsecret" not in _shown(raised)
