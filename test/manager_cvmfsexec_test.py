@@ -142,6 +142,36 @@ class CvmfsExecManagerTest(BaseManagerTestCase):
         finally:
             shutil.rmtree(shared_dir)
 
+    def test_namespace_launcher_dir_runs_outside_job_directory(self):
+        shared_dir = tempfile.mkdtemp()
+        local_dir = tempfile.mkdtemp()
+        try:
+            launcher = os.path.join(shared_dir, "cvmfsexec")
+            with open(launcher, "w") as fh:
+                fh.write(FAKE_CVMFSEXEC)
+            os.chmod(launcher, 0o755)
+            config = dict(NAMESPACE_CONFIG, path=launcher, launcher_dir=local_dir)
+            manager = Manager("_default_", self.app, cvmfsexec=config)
+            job_id = manager.setup_job("303", "tool1", "1.0.0")
+            job_dir = manager.job_directory(job_id).job_directory
+            manager.launch(job_id, "echo ran > ../metadata/tool_stdout")
+            wait_for(
+                lambda: manager.get_status(job_id),
+                "the job to complete",
+                until=lambda status: status in ["complete", "failed", "cancelled"],
+                timeout=30,
+            )
+            assert manager.return_code(job_id) == 0, manager.job_stderr_contents(job_id)
+            assert manager.stdout_contents(job_id) == b"ran\n"
+            assert not os.path.exists(os.path.join(job_dir, ".cvmfsexec"))
+            assert not os.path.exists(os.path.join(job_dir, "cvmfsexec"))
+            assert os.listdir(local_dir) == []
+            assert ("cvmfsexec: launcher in %s/cvmfsexec-" % local_dir).encode() in manager.job_stderr_contents(job_id)
+            manager.clean(job_id)
+        finally:
+            shutil.rmtree(shared_dir)
+            shutil.rmtree(local_dir)
+
     def test_failed_preamble_writes_return_code(self):
         # Queued managers take the return code from the file the job command
         # writes; a preamble failure exits before the command, so the preamble
