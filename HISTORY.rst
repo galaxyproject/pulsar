@@ -13,7 +13,8 @@ History
   report an ``object_store_staging_directory`` for the metadata step to write
   the outputs to, and a launch's ``output_targets_url`` tells postprocessing
   where to ask for the targets. Uploads are single PUTs or multipart, through a
-  new ``put_file`` transport. `Pull Request 572`_
+  new ``put_file`` transport; a multipart target's parts upload up to its
+  ``max_concurrency`` at once. `Pull Request 572`_
 
 
 

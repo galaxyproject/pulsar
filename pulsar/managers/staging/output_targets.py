@@ -5,7 +5,8 @@ into the job's object store staging directory, with a manifest: one JSON record 
 file, naming it by a path relative to that directory. After the job, Pulsar sends
 Galaxy the records (each file's size in place of its path) and uploads each file to
 the target Galaxy answers with: a single PUT, or a multipart upload whose parts Pulsar
-PUTs and Galaxy then completes. Completing reports the ETag each part's PUT answered
+PUTs, up to the target's ``max_concurrency`` at once (one at a time if it names none),
+and Galaxy then completes. Completing reports the ETag each part's PUT answered
 with, or null where it answered without one (Azure's Put Block does): what to check
 is Galaxy's call. Targets may point straight at Galaxy's object store,
 so no storage credentials reach the job. A target URL relative to the targets URL is
@@ -15,7 +16,14 @@ import json
 import logging
 import os
 import stat
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    wait,
+)
 from functools import partial
+from itertools import islice
 from typing import (
     Any,
     Callable,
@@ -131,6 +139,9 @@ def _validate_target(target: Any, size: int) -> None:
         return
     if target_type != "multipart":
         raise OutputStagingError(f"Galaxy issued an unknown output target type: {target_type!r}")
+    max_concurrency = target.get("max_concurrency", 1)
+    if type(max_concurrency) is not int or max_concurrency < 1:
+        raise OutputStagingError(f"Galaxy issued an invalid max_concurrency for a multipart target: {max_concurrency!r}")
     covered = 0
     for part in sorted(target["parts"], key=lambda part: part["offset"]):
         if part["offset"] != covered or part["size"] <= 0:
@@ -148,14 +159,50 @@ def _upload(
         upload = partial(put_file, url, path, size=size, headers=target.get("headers"))
         action_executor.execute(upload, f"uploading {path}")
         return
-    completed = []
-    for part in target["parts"]:
-        url = urljoin(targets_url, part["url"])
-        upload_part = partial(put_file, url, path, offset=part["offset"], size=part["size"], headers=part.get("headers"))
-        response_headers = action_executor.execute(upload_part, f"uploading part {part['part_number']} of {path}")
-        completed.append({"part_number": part["part_number"], "etag": response_headers.get("etag")})
+    parts = target["parts"]
+    etags = _upload_parts(path, parts, targets_url, action_executor, target.get("max_concurrency", 1))
+    completed = [{"part_number": part["part_number"], "etag": etags[part["part_number"]]} for part in parts]
     complete_url = urljoin(targets_url, target["complete_url"])
     action_executor.execute(partial(_complete, complete_url, completed), f"completing the upload of {path}")
+
+
+def _upload_parts(
+    path: str,
+    parts: List[Dict[str, Any]],
+    targets_url: str,
+    action_executor: "RetryActionExecutor",
+    max_concurrency: int,
+) -> Dict[int, Optional[str]]:
+    """PUT the parts, up to ``max_concurrency`` at once, and return each part's ETag by part number.
+
+    A part starts only as another succeeds, and none once one has failed; that part's error is
+    raised after the parts still in flight finish.
+    """
+    etags: Dict[int, Optional[str]] = {}
+    not_started = iter(parts)
+    running: Dict[Future[Optional[str]], Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(max_concurrency, len(parts)))) as pool:
+
+        def start(count: int) -> None:
+            for part in islice(not_started, count):
+                running[pool.submit(_upload_part, path, part, targets_url, action_executor)] = part
+
+        start(max_concurrency)
+        while running:
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                etags[running.pop(future)["part_number"]] = future.result()
+            start(len(done))
+    return etags
+
+
+def _upload_part(
+    path: str, part: Dict[str, Any], targets_url: str, action_executor: "RetryActionExecutor"
+) -> Optional[str]:
+    url = urljoin(targets_url, part["url"])
+    upload_part = partial(put_file, url, path, offset=part["offset"], size=part["size"], headers=part.get("headers"))
+    response_headers = action_executor.execute(upload_part, f"uploading part {part['part_number']} of {path}")
+    return response_headers.get("etag")
 
 
 def _complete(complete_url: str, parts: List[Dict[str, Any]]) -> None:

@@ -5,11 +5,14 @@ single PUTs, or multipart uploads completed through Galaxy.
 """
 import json
 import os
+import threading
 from typing import (
     Any,
+    Callable,
     Dict,
     List,
     Optional,
+    Set,
 )
 from urllib.parse import parse_qs
 
@@ -48,8 +51,22 @@ class FakeGalaxy:
         prefix: str = "",
         relative_urls: bool = False,
         part_etags: bool = True,
+        max_concurrency: Optional[int] = None,
+        failing_parts: Optional[Set[int]] = None,
+        on_part: Optional[Callable[[int], None]] = None,
     ):
         self.part_size = part_size
+        # The store's upload_max_concurrency, which Galaxy issues with a multipart target.
+        self.max_concurrency = max_concurrency
+        # Parts whose every PUT fails.
+        self.failing_parts = failing_parts or set()
+        # Called with a part's number while its PUT is in flight, before the fake answers it.
+        self.on_part = on_part
+        self.part_puts: List[int] = []
+        self.finished_parts: List[int] = []
+        self.max_in_flight = 0
+        self.changed = threading.Condition()
+        self._in_flight = 0
         # Azure's Put Block answers without an ETag.
         self.part_etags = part_etags
         # Galaxy may answer with URLs relative to the targets URL for uploads it handles itself.
@@ -88,7 +105,8 @@ class FakeGalaxy:
             part = parse_qs(environ.get("QUERY_STRING", "")).get("part")
             if part:
                 part_number = int(part[0])
-                self.parts.setdefault(key, {})[part_number] = body
+                if not self._put_part(key, part_number, body):
+                    return _respond(start_response, self.put_status, b"no")
                 etag = f'"etag-{key}-{part_number}"' if self.part_etags else None
             else:
                 self.objects[key] = body
@@ -97,10 +115,28 @@ class FakeGalaxy:
         if method == "POST" and path.startswith("/complete/"):
             key = path[len("/complete/"):]
             self.completions[key] = json.loads(body)["parts"]
-            parts = self.parts[key]
+            parts = self.parts.get(key, {})
             self.objects[key] = b"".join(parts[n] for n in sorted(parts))
             return _respond(start_response, "200 OK", b"{}", "application/json")
         return _respond(start_response, "404 Not Found", b"")
+
+    def _put_part(self, key: str, part_number: int, body: bytes) -> bool:
+        with self.changed:
+            self.part_puts.append(part_number)
+            self._in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self._in_flight)
+        try:
+            if self.on_part:
+                self.on_part(part_number)
+            stored = part_number not in self.failing_parts
+            if stored:
+                self.parts.setdefault(key, {})[part_number] = body
+            return stored
+        finally:
+            with self.changed:
+                self._in_flight -= 1
+                self.finished_parts.append(part_number)
+                self.changed.notify_all()
 
     def _target(self, base: str, key: str, size: int) -> Dict[str, Any]:
         if self.part_size is None:
@@ -113,7 +149,10 @@ class FakeGalaxy:
                 "offset": offset,
                 "size": min(self.part_size, size - offset),
             })
-        return {"type": "multipart", "parts": parts, "complete_url": f"{base}complete/{key}"}
+        target: Dict[str, Any] = {"type": "multipart", "parts": parts, "complete_url": f"{base}complete/{key}"}
+        if self.max_concurrency is not None:
+            target["max_concurrency"] = self.max_concurrency
+        return target
 
 
 def _respond(start_response, status, body, content_type="text/plain", headers=None):
@@ -235,6 +274,65 @@ def test_relative_target_urls_resolve_against_the_targets_url(staging_directory,
         upload_outputs(staging_directory, targets_url, _executor(), _never_cancelled)
     assert galaxy.objects == {"0": content}
 
+
+def test_multipart_target_uploads_up_to_its_max_concurrency_parts_at_once(staging_directory):
+    content = b"0123456789ab"
+    _stage(staging_directory, {"big.dat": content})
+    # Each part's PUT waits until three are in flight, so this completes only if they overlap.
+    together = threading.Barrier(3)
+    galaxy = FakeGalaxy(part_size=2, max_concurrency=3, on_part=lambda _: together.wait(timeout=5))
+    with _serve(galaxy) as server:
+        upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+    assert galaxy.max_in_flight == 3
+    assert galaxy.objects["0"] == content
+
+
+def test_multipart_target_without_max_concurrency_uploads_one_part_at_a_time(staging_directory):
+    # Galaxy versions that don't issue max_concurrency get the uploads they always did.
+    content = b"0123456789"
+    _stage(staging_directory, {"big.dat": content})
+    galaxy = FakeGalaxy(part_size=2, on_part=lambda _: threading.Event().wait(0.05))
+    with _serve(galaxy) as server:
+        upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+    assert galaxy.max_in_flight == 1
+    assert galaxy.objects["0"] == content
+
+
+def test_parts_are_completed_in_part_order_whatever_order_they_finish_in(staging_directory):
+    content = b"0123456789"
+    _stage(staging_directory, {"big.dat": content})
+
+    def finish_part_1_last(part_number):
+        if part_number == 1:
+            with galaxy.changed:
+                galaxy.changed.wait_for(lambda: len(galaxy.finished_parts) == 2, timeout=5)
+
+    galaxy = FakeGalaxy(part_size=4, max_concurrency=3, on_part=finish_part_1_last)
+    with _serve(galaxy) as server:
+        upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+    assert galaxy.finished_parts[-1] == 1
+    assert [part["part_number"] for part in galaxy.completions["0"]] == [1, 2, 3]
+    assert galaxy.objects["0"] == content
+
+
+def test_failed_parts_start_no_others(staging_directory):
+    # Every part in flight fails, so no success can start another before Pulsar sees a failure.
+    _stage(staging_directory, {"big.dat": b"0123456789ab"})
+    galaxy = FakeGalaxy(part_size=2, max_concurrency=2, failing_parts={1, 2})
+    with _serve(galaxy) as server:
+        with pytest.raises(Exception):
+            upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+    assert sorted(galaxy.part_puts) == [1, 2]
+    assert galaxy.completions == {}
+
+
+def test_empty_output_with_a_multipart_target_completes_without_parts(staging_directory):
+    _stage(staging_directory, {"empty.dat": b""})
+    galaxy = FakeGalaxy(part_size=4, max_concurrency=3)
+    with _serve(galaxy) as server:
+        upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+    assert galaxy.completions == {"0": []}
+    assert galaxy.objects == {"0": b""}
 
 def test_failed_upload_is_retried(staging_directory):
     _stage(staging_directory, {"a.dat": b"retried"})
@@ -379,6 +477,20 @@ def test_multipart_target_whose_parts_do_not_cover_the_file_is_refused(staging_d
         with pytest.raises(OutputStagingError):
             upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
 
+
+@pytest.mark.parametrize("max_concurrency", [0, -1, "3", 1.5, True, None])
+def test_multipart_target_with_an_invalid_max_concurrency_is_refused(staging_directory, max_concurrency):
+    _stage(staging_directory, {"big.dat": b"0123456789"})
+    galaxy = FakeGalaxy()
+    galaxy.targets_override = [{
+        "type": "multipart",
+        "parts": [{"part_number": 1, "offset": 0, "size": 10, "url": "http://unused.example/objects/0?part=1"}],
+        "complete_url": "http://unused.example/complete/0",
+        "max_concurrency": max_concurrency,
+    }]
+    with _serve(galaxy) as server:
+        with pytest.raises(OutputStagingError):
+            upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
 
 def test_unknown_target_type_is_refused(staging_directory):
     _stage(staging_directory, {"a.dat": b"x"})
