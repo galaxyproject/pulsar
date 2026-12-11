@@ -1,4 +1,5 @@
 import copy
+import functools
 import logging
 import socket
 import threading
@@ -156,9 +157,7 @@ class PulsarExchange:
         connection_kwargs.setdefault("heartbeat", self.__heartbeat)
         queue = self.__queue(queue_name)
         log.debug("Consuming queue '%s'", queue)
-        callbacks = [self.__ack_callback]
-        if callback is not None:
-            callbacks.append(callback)
+        callbacks = [functools.partial(self.__handle_message, callback)]
         while check:
             heartbeat_thread = None
             try:
@@ -178,31 +177,16 @@ class PulsarExchange:
                 raise
         log.info("Done consuming queue %s" % queue_name)
 
-    def __ack_callback(self, body, message):
-        if ACK_UUID_KEY in body:
-            # The consumer of a normal queue has received a message requiring
-            # acknowledgement
-            ack_uuid = body[ACK_UUID_KEY]
-            ack_queue = body[ACK_QUEUE_KEY]
-            response = {ACK_UUID_RESPONSE_KEY: ack_uuid}
-            log.debug('Acknowledging UUID %s on queue %s', ack_uuid, ack_queue)
-            self.publish(ack_queue, response)
-            if self.consume_uuid_store is None:
-                log.warning('Received an ack request (UUID: %s, response queue: '
-                            '%s) but ack UUID persistence is not enabled, check '
-                            'your config', ack_uuid, ack_queue)
-            elif ack_uuid not in self.consume_uuid_store:
-                # This message has not been seen before, store the uuid so it
-                # is not operated on more than once
-                self.consume_uuid_store[ack_uuid] = time()
-            else:
-                # This message has been seen before, prevent downstream
-                # callbacks from processing normally by acknowledging it here,
-                # still send the ack reply
-                log.warning('Message with UUID %s on queue %s has already '
-                            'been performed, skipping callback', ack_uuid, ack_queue)
-                message.ack()
-        elif ACK_UUID_RESPONSE_KEY in body:
+    def __handle_message(self, callback, body, message):
+        """Pass a consumed message to ``callback``, acknowledging it to its publisher only if that succeeds.
+
+        A message that requests acknowledgement stays in its publisher's store until the
+        acknowledgement arrives, and the publisher republishes it until then. Acknowledging only
+        after ``callback`` returns therefore makes a message whose callback raised, say because
+        the consumer's database was unreachable, come back instead of being lost. ``callback``
+        acknowledges the message to the broker itself, as before.
+        """
+        if ACK_UUID_RESPONSE_KEY in body:
             # The consumer of an ack queue has received an ack, remove it from the store
             ack_uuid = body[ACK_UUID_RESPONSE_KEY]
             log.debug('Got acknowledgement for UUID %s, will remove from store', ack_uuid)
@@ -212,6 +196,59 @@ class PulsarExchange:
             except KeyError:
                 log.warning('Cannot remove UUID %s from store, already removed', ack_uuid)
             message.ack()
+            return
+        if ACK_UUID_KEY not in body:
+            if callback is not None and not self.__call(callback, body, message):
+                log.warning('Message on queue %s was not handled and will not be published '
+                            'again, enable acknowledgements to retry such messages',
+                            message.delivery_info.get('routing_key'))
+            return
+        ack_uuid = body[ACK_UUID_KEY]
+        ack_queue = body[ACK_QUEUE_KEY]
+        if self.consume_uuid_store is None:
+            log.warning('Received an ack request (UUID: %s, response queue: '
+                        '%s) but ack UUID persistence is not enabled, check '
+                        'your config', ack_uuid, ack_queue)
+        elif ack_uuid in self.consume_uuid_store:
+            # This message has been handled before, or is being handled by a
+            # consumer sharing the store: acknowledge it without passing it on.
+            log.warning('Message with UUID %s on queue %s has already '
+                        'been performed, skipping callback', ack_uuid, ack_queue)
+            self.__acknowledge(ack_uuid, ack_queue)
+            message.ack()
+            return
+        else:
+            # Recorded before the callback runs, so that a republished copy
+            # reaching another consumer meanwhile is not handled twice.
+            self.consume_uuid_store[ack_uuid] = time()
+        if callback is not None and not self.__call(callback, body, message):
+            log.warning('Message with UUID %s on queue %s was not handled, not '
+                        'acknowledging it so that it is published again', ack_uuid, ack_queue)
+            if self.consume_uuid_store is not None:
+                try:
+                    del self.consume_uuid_store[ack_uuid]
+                except KeyError:
+                    pass
+            return
+        self.__acknowledge(ack_uuid, ack_queue)
+
+    @staticmethod
+    def __call(callback, body, message):
+        """Run ``callback``, returning whether it succeeded; ack a failed message to the broker if it did not."""
+        try:
+            callback(body, message)
+            return True
+        except Exception as exc:
+            # The callback logs its own traceback.
+            log.warning('Failed to handle message: %r', exc)
+            if not message.acknowledged:
+                # Redelivering it right away would most likely fail again.
+                message.ack()
+            return False
+
+    def __acknowledge(self, ack_uuid, ack_queue):
+        log.debug('Acknowledging UUID %s on queue %s', ack_uuid, ack_queue)
+        self.publish(ack_queue, {ACK_UUID_RESPONSE_KEY: ack_uuid})
 
     def __handle_io_error(self, exc: BaseException, heartbeat_thread: Optional[threading.Thread] = None):
         # In testing, errno is None
