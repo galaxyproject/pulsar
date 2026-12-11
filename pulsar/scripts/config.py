@@ -4,6 +4,8 @@ import os
 import string
 import sys
 
+import yaml
+
 from pulsar.client.galaxy_byoc import (
     GalaxyBYOCRegistrationError,
     register_with_galaxy,
@@ -370,6 +372,28 @@ def _determine_mode(args):
 RELAY_CREDENTIALS_FILENAME = "relay_credentials.json"
 
 
+def _relay_app_config(args, directory):
+    """Return the app.yml settings every relay-connected Pulsar needs.
+
+    Job files and persisted state go beside the credentials. Pulsar's defaults
+    are relative to its working directory, so they depend on how it is started
+    and can end up inside the install directory.
+    """
+    return {
+        "message_queue_url": args.relay_url,
+        "message_queue_credentials_file": os.path.join(directory, RELAY_CREDENTIALS_FILENAME),
+        "staging_directory": os.path.join(directory, "staging"),
+        "persistence_directory": os.path.join(directory, "persisted_data"),
+    }
+
+
+def _dump_app_config(app_config):
+    """Serialize ``app_config`` and create the directories it names."""
+    for key in ("staging_directory", "persistence_directory"):
+        os.makedirs(app_config[key], exist_ok=True)
+    return yaml.safe_dump(app_config, default_flow_style=False, sort_keys=False)
+
+
 def _run_register_with_galaxy(args, directory):
     """Drive ``pulsar-config --register-with-galaxy`` end-to-end."""
     credentials_path = os.path.join(directory, RELAY_CREDENTIALS_FILENAME)
@@ -388,21 +412,23 @@ def _run_register_with_galaxy(args, directory):
     # minted during registration, via the credentials file we just wrote.
     manager_name = result["manager_name"]
     app_yaml_path = os.path.join(directory, DEFAULT_APP_YAML)
+    app_config = {"managers": {manager_name: {}}, **_relay_app_config(args, directory)}
     if os.path.exists(app_yaml_path) and not args.force:
         print(
             " - {path} already exists; not overwriting. Configure your Pulsar to "
-            "use manager.name='{m}' and message_queue_credentials_file='{c}'.".format(
-                path=app_yaml_path, m=manager_name, c=credentials_path
+            "use manager.name='{m}' and message_queue_credentials_file='{c}'. "
+            "If staging_directory and persistence_directory are not set, they "
+            "depend on the directory Pulsar is started from; consider '{s}' "
+            "and '{p}'.".format(
+                path=app_yaml_path,
+                m=manager_name,
+                c=credentials_path,
+                s=app_config["staging_directory"],
+                p=app_config["persistence_directory"],
             )
         )
     else:
-        contents = (
-            "---\n"
-            "managers:\n"
-            "  {m}: {{}}\n"
-            'message_queue_url: "{url}"\n'
-            'message_queue_credentials_file: "{c}"\n'
-        ).format(m=manager_name, url=args.relay_url, c=credentials_path)
+        contents = "---\n" + _dump_app_config(app_config)
         with open(app_yaml_path, "w") as fh:
             fh.write(contents)
         print(" - {path} written (manager.name='{m}').".format(path=app_yaml_path, m=manager_name))
@@ -498,10 +524,7 @@ def _handle_app_yaml(args, directory):
             # pulsar-relay (HTTP) mode. Use a refresh-token credentials file
             # bootstrapped by `pulsar-config --login`, falling back to legacy
             # username/password placeholders the operator can fill in by hand.
-            contents += 'message_queue_url: "{}"\n'.format(args.relay_url)
-            contents += 'message_queue_credentials_file: "{}"\n'.format(
-                os.path.join(directory, RELAY_CREDENTIALS_FILENAME)
-            )
+            contents += _dump_app_config(_relay_app_config(args, directory))
             contents += '## Or, for legacy password-based relay auth:\n'
             contents += '#message_queue_username: admin\n'
             contents += '#message_queue_password: changeme\n'
