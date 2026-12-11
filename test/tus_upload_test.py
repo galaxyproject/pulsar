@@ -1,5 +1,7 @@
+import socket
 import threading
 import time
+import traceback
 from contextlib import contextmanager
 from http.server import (
     BaseHTTPRequestHandler,
@@ -47,13 +49,18 @@ class _TusHandler(BaseHTTPRequestHandler):
         state = self._record()
         body = self._body()
         path = urlparse(self.path).path
-        if path == TUS_PATH:
+        if path == TUS_PATH and state["create_status"] != 201:
+            self._respond(state["create_status"])
+        elif path == TUS_PATH:
             upload_id = f"upload{len(state['uploads'])}"
             state["uploads"][upload_id] = {
                 "length": int(self.headers["Upload-Length"]),
                 "data": b"",
             }
-            self._respond(201, {"Location": f"{TUS_PATH}/{upload_id}", "Tus-Resumable": "1.0.0"})
+            location = state["location"] or f"{TUS_PATH}/{{upload_id}}"
+            self._respond(201, {"Location": location.format(upload_id=upload_id), "Tus-Resumable": "1.0.0"})
+        elif state["complete_status"] != 200:
+            self._respond(state["complete_status"])
         else:
             state["completed"].append(parse_qs(body.decode())["session_id"][0])
             self._respond(200)
@@ -92,7 +99,9 @@ class _TusHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _tus_server(patch_response=None, patch_failures=(), head_failures=()):
+def _tus_server(
+    patch_response=None, patch_failures=(), head_failures=(), create_status=201, complete_status=200, location=None
+):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _TusHandler)
     server.daemon_threads = True
     state = {
@@ -102,6 +111,9 @@ def _tus_server(patch_response=None, patch_failures=(), head_failures=()):
         "patch_response": patch_response,
         "patch_failures": list(patch_failures),
         "head_failures": list(head_failures),
+        "create_status": create_status,
+        "complete_status": complete_status,
+        "location": location,
     }
     server.state = state  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -244,3 +256,62 @@ def test_tus_upload_failure_fails_stage_out(tmp_path, monkeypatch, patch_respons
     # Even for a working-directory output, stage-out must fail the job rather
     # than downgrade the failure to a warning.
     assert not _allow_collect_failure("output_workdir", exc_info.value)
+
+
+def _shown(raised):
+    """The raised error as a log line with its traceback shows it, the errors it was raised from included."""
+    return "".join(traceback.format_exception(raised.type, raised.value, raised.tb))
+
+
+@pytest.mark.parametrize("create_status, complete_status, match", [
+    (403, 200, "Failed to create tus upload at http://127.0.0.1:[0-9]+/api/job_files/resumable_upload: status 403"),
+    (201, 403, "403 Client Error: Forbidden for url: http://127.0.0.1:[0-9]+/api/jobs/1/files$"),
+], ids=["create", "complete"])
+def test_tus_upload_http_error_leaves_out_the_url_query(tmp_path, create_status, complete_status, match):
+    # The query holds Galaxy's job key, which would let a reader of the error fetch the job's files.
+    path = tmp_path / "out.dat"
+    path.write_bytes(b"123456")
+
+    with _tus_server(create_status=create_status, complete_status=complete_status) as (url, state), \
+            pytest.raises(requests.HTTPError, match=match) as raised:
+        tus.tus_upload_file(url, str(path))
+
+    assert http_status_code(raised.value) == 403
+    assert "job_key" not in _shown(raised)
+
+
+def _url_nothing_listens_on():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+def test_tus_upload_connection_error_leaves_out_the_url_query(tmp_path):
+    path = tmp_path / "out.dat"
+    path.write_bytes(b"123456")
+    url = f"{_url_nothing_listens_on()}/api/jobs/1/files?job_key=k&path=/out.dat"
+
+    with pytest.raises(requests.ConnectionError) as raised:
+        tus.tus_upload_file(url, str(path))
+
+    shown = _shown(raised)
+    assert "/api/job_files/resumable_upload" in shown
+    assert "job_key" not in shown
+
+
+def test_tus_upload_retries_leave_out_the_upload_url_query(tmp_path, monkeypatch, caplog):
+    # The upload URL comes from the server's Location, which may carry a signature of its own.
+    # Here it points where nothing listens, as after Galaxy restarts mid-upload.
+    monkeypatch.setattr(tus, "PULSAR_TUS_RETRIES", 1)
+    path = tmp_path / "out.dat"
+    path.write_bytes(b"123456")
+    location = f"{_url_nothing_listens_on()}{TUS_PATH}/{{upload_id}}?sig=locationsecret"
+
+    with _tus_server(location=location) as (url, state), pytest.raises(requests.ConnectionError) as raised:
+        tus.tus_upload_file(url, str(path))
+
+    retries = [record for record in caplog.records if record.name == tus.__name__]
+    assert len(retries) == 1
+    assert f"{TUS_PATH}/upload0" in retries[0].getMessage()
+    assert "locationsecret" not in retries[0].getMessage()
+    assert "locationsecret" not in _shown(raised)

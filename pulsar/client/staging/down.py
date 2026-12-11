@@ -11,6 +11,7 @@ from os.path import (
 
 from ..action_mapper import FileActionMapper
 from ..staging import COMMAND_VERSION_FILENAME
+from ..transport.redact import without_query
 from ..transport.transient import (
     http_status_code,
     is_transport_error,
@@ -265,7 +266,7 @@ class ResultsCollector:
                     "This is expected when the output dataset was purged or deleted "
                     "while the job was running.",
                     name,
-                    getattr(action, "url", None) or getattr(action, "path", action),
+                    _url_or_path(action),
                 )
                 return False
             if _allow_collect_failure(output_type, e):
@@ -280,6 +281,12 @@ class ResultsCollector:
                 )
             else:
                 raise
+
+
+def _url_or_path(action):
+    """Where ``action`` stages its file, as the log shows it: its URL's query holds the job key."""
+    url = getattr(action, "url", None)
+    return without_query(url) if url else getattr(action, "path", action)
 
 
 class DownloadExceptionTracker:

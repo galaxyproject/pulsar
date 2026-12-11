@@ -2,6 +2,8 @@ import logging
 
 import requests
 
+from .redact import requests_errors_without_queries
+
 try:
     import requests_toolbelt
 except ImportError:
@@ -12,7 +14,7 @@ log = logging.getLogger(__name__)
 
 
 def post_file(url, path):
-    with open(path, "rb") as f:
+    with requests_errors_without_queries(url), open(path, "rb") as f:
         if requests_toolbelt is not None:
             # Streaming multipart upload — avoids loading the whole file into memory.
             m = requests_toolbelt.MultipartEncoder(fields={"file": ("filename", f)})
@@ -36,12 +38,12 @@ def post_bytes(url, name, data, session=None, timeout=None):
     Pass a ``requests.Session`` to reuse connections across calls.
     """
     poster = session if session is not None else requests
-    with poster.post(url, files={"file": (name, data)}, timeout=timeout) as response:
+    with requests_errors_without_queries(url), poster.post(url, files={"file": (name, data)}, timeout=timeout) as response:
         response.raise_for_status()
 
 
 def get_file(url, path):
-    with requests.get(url, stream=True) as response:
+    with requests_errors_without_queries(url), requests.get(url, stream=True) as response:
         response.raise_for_status()
         with open(path, 'wb') as f:
             for chunk in response.iter_content(chunk_size=1024):

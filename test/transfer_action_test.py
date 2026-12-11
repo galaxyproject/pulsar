@@ -51,6 +51,16 @@ def test_action_survives_being_rebuilt_from_its_dict(action):
     assert rebuilt.to_dict() == action.to_dict()
 
 
+@pytest.mark.parametrize("action_class", [RemoteTransferAction, RemoteTransferTusAction])
+def test_remote_transfer_action_is_shown_without_its_url_query(action_class):
+    # Staging logs the action as it retries, and the query holds Galaxy's job key.
+    action = action_class(SOURCE, url=URL)
+    assert "url=http://galaxy.test/api/jobs/1/files" in str(action)
+    assert "job_key" not in str(action)
+    # Pulsar is still sent the whole URL.
+    assert action.to_dict()["url"] == URL
+
+
 @pytest.mark.parametrize("action_type", ["hardlink", "remote_hardlink"])
 def test_hardlink_staging_in_and_out(tmp_path, action_type):
     source = tmp_path / "source"

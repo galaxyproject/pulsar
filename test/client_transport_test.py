@@ -1,6 +1,9 @@
 import contextlib
+import logging
 import os
+import socket
 import threading
+import traceback
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest import mock
@@ -308,6 +311,169 @@ def test_curl_get_file_retry_after_error_response_keeps_error_body_out(tmp_path)
         executor = RetryActionExecutor(max_retries=1, interval_start=0.01, interval_step=0.01, interval_max=0.05)
         executor.execute(lambda: get_file(server.application_url, str(output)), "curl-transient-test")
         assert output.read_bytes() == contents
+
+
+# The credentials Galaxy puts in the queries of the URLs it gives Pulsar: its job key, the
+# signatures of its staging URLs, and those of presigned object store URLs.
+CREDENTIALS = ("jobkeysecret", "stagingsignature", "presignedsignature")
+CREDENTIALS_QUERY = "?path=/data/input.dat&job_key=jobkeysecret&sig=stagingsignature&X-Amz-Signature=presignedsignature"
+
+
+def _assert_names_the_url_but_not_its_query(text, url):
+    assert url in text
+    for credential in CREDENTIALS:
+        assert credential not in text
+    assert "path=/data/input.dat" not in text
+
+
+def _shown(raised):
+    """The raised error as a log line with its traceback shows it, the errors it was raised from included."""
+    return "".join(traceback.format_exception(raised.type, raised.value, raised.tb))
+
+
+def _url_nothing_listens_on():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return "http://127.0.0.1:%d/api/jobs/1/files" % s.getsockname()[1]
+
+
+class _HeadRefusingApp:
+    """WSGI app serving ``contents`` that refuses HEAD, so a partial download cannot be sized."""
+
+    def __init__(self, contents):
+        self.contents = contents
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            start_response("403 Forbidden", [("Content-Length", "0")])
+            return [b""]
+        start_response("200 OK", [("Content-Length", str(len(self.contents)))])
+        return [self.contents]
+
+
+class _NoContentLengthHeadApp(_HeadRefusingApp):
+    """WSGI app serving ``contents`` whose HEAD response has no Content-Length, so a partial download cannot be sized."""
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            start_response("200 OK", [])
+            # Not a list, which waitress would give a Content-Length.
+            return iter([b""])
+        return super().__call__(environ, start_response)
+
+
+@skip_unless_module("pycurl")
+@pytest.mark.parametrize(
+    "app",
+    [
+        # Logs the URL as the transfer resumes, and again as it restarts.
+        _RangeRefusingApp(b" Test123 ", reported_size=100),
+        _HeadRefusingApp(b" Test123 "),
+        _NoContentLengthHeadApp(b" Test123 "),
+    ],
+    ids=["resume-refused", "head-refused", "head-without-content-length"],
+)
+def test_curl_logs_name_the_url_but_not_its_query(tmp_path, caplog, app):
+    # A resubmitted job's URLs still work: a log line holding one would let its reader fetch the job's files.
+    with server_for_test_app(TestApp(app)) as server:
+        output = tmp_path / "out"
+        output.write_bytes(b" Tes")
+        with caplog.at_level(logging.INFO, logger=curl_transport.__name__):
+            get_file(server.application_url + CREDENTIALS_QUERY, str(output))
+    assert output.read_bytes() == b" Test123 "
+    assert caplog.records
+    for record in caplog.records:
+        _assert_names_the_url_but_not_its_query(record.getMessage(), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_get_file_error_names_the_url_but_not_its_query(tmp_path):
+    with files_server() as (server, directory):
+        with pytest.raises(PulsarClientTransportError) as raised:
+            get_file(server.application_url + CREDENTIALS_QUERY, str(tmp_path / "out"))
+    _assert_names_the_url_but_not_its_query(str(raised.value), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_post_file_error_names_the_url_but_not_its_query(tmp_path):
+    local_file = tmp_path / "local"
+    local_file.write_bytes(b"output")
+    with files_server() as (server, directory):
+        with pytest.raises(PulsarClientTransportError) as raised:
+            post_file(server.application_url + CREDENTIALS_QUERY, str(local_file))
+    _assert_names_the_url_but_not_its_query(str(raised.value), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_post_file_of_a_missing_file_names_the_url_but_not_its_query(tmp_path):
+    url = "http://galaxy.example/api/jobs/1/files"
+    with pytest.raises(FileNotFoundError) as raised:
+        post_file(url + CREDENTIALS_QUERY, str(tmp_path / "missing"))
+    _assert_names_the_url_but_not_its_query(str(raised.value), url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_get_file_retry_connection_error_names_the_url_but_not_its_query(tmp_path):
+    # A failed attempt leaves its output file behind, so the retry first sizes it with a HEAD
+    # request, whose error requests raises.
+    output = tmp_path / "out"
+    output.write_bytes(b"")
+    url = _url_nothing_listens_on()
+    with pytest.raises(requests_module.ConnectionError) as raised:
+        get_file(url + CREDENTIALS_QUERY, str(output))
+    # Still retried.
+    assert is_transient_http_error(raised.value)
+    # requests names the URL's path, and its query, but not its host.
+    _assert_names_the_url_but_not_its_query(_shown(raised), "/api/jobs/1/files")
+
+
+@pytest.mark.parametrize("transfer", ["get", "post"])
+def test_requests_http_error_names_the_url_but_not_its_query(tmp_path, transfer):
+    local_file = tmp_path / "local"
+    local_file.write_bytes(b"output")
+    with files_server() as (server, directory):
+        url = server.application_url + CREDENTIALS_QUERY
+        with pytest.raises(requests_module.HTTPError) as raised:
+            if transfer == "get":
+                requests_get_file(url, str(tmp_path / "out"))
+            else:
+                requests_post_file(url, str(local_file))
+    # Still classified by its status code.
+    assert raised.value.response.status_code == 500
+    _assert_names_the_url_but_not_its_query(_shown(raised), server.application_url)
+
+
+@pytest.mark.parametrize("fragment", ["", "#fragment"], ids=["plain", "with-fragment"])
+def test_requests_connection_error_names_the_url_but_not_its_query(tmp_path, fragment):
+    # requests sends no fragment, so its error shows the query without one.
+    url = _url_nothing_listens_on()
+    with pytest.raises(requests_module.ConnectionError) as raised:
+        requests_get_file(url + CREDENTIALS_QUERY + fragment, str(tmp_path / "out"))
+    assert is_transient_http_error(raised.value)
+    _assert_names_the_url_but_not_its_query(_shown(raised), "/api/jobs/1/files")
+
+
+class _SigningRedirectApp:
+    """WSGI app that redirects to its URL with a signature added to the query, then refuses that."""
+
+    def __call__(self, environ, start_response):
+        query = environ["QUERY_STRING"]
+        if "X-Amz-Signature" in query:
+            start_response("403 Forbidden", [("Content-Length", "0")])
+        else:
+            start_response("302 Found", [("Location", f"/?{query}&X-Amz-Signature=presignedsignature"), ("Content-Length", "0")])
+        return [b""]
+
+
+def test_requests_error_after_redirect_to_a_longer_query_names_neither_query(tmp_path):
+    # The query redirected to starts with the one asked for: removing the shorter one first
+    # would leave the signature behind.
+    query = "?path=/data/input.dat&job_key=jobkeysecret"
+    with server_for_test_app(TestApp(_SigningRedirectApp())) as server:
+        with pytest.raises(requests_module.HTTPError) as raised:
+            requests_get_file(server.application_url + query, str(tmp_path / "out"))
+    assert raised.value.response.status_code == 403
+    _assert_names_the_url_but_not_its_query(_shown(raised), server.application_url)
 
 
 def test_urllib_status_code():
