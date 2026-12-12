@@ -890,3 +890,33 @@ def test_put_file_sends_a_header_with_an_empty_value(tmp_path, put_file):
         put_file(server.application_url, str(source), headers={"x-amz-meta-test": ""})
     (request,) = app.requests
     assert request["custom"] == ""
+
+
+@pytest.mark.parametrize(
+    "app",
+    [lambda: _RecordingPutApp(status="403 Forbidden"), lambda: _RedirectingApp("307 Temporary Redirect")],
+    ids=["refused", "redirected"],
+)
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_error_names_the_url_but_not_its_query(tmp_path, put_file, app):
+    # A presigned upload URL's query is its signature.
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    with server_for_test_app(TestApp(app())) as server:
+        with pytest.raises(Exception) as raised:
+            put_file(f"{server.application_url}/upload{CREDENTIALS_QUERY}", str(source))
+    # Still classified by its status code.
+    assert http_status_code(raised.value) in (403, 307)
+    _assert_names_the_url_but_not_its_query(_shown(raised), f"{server.application_url}/upload")
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_connection_error_leaves_out_the_urls_query(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    with pytest.raises(Exception) as raised:
+        put_file(_url_nothing_listens_on() + CREDENTIALS_QUERY, str(source))
+    # Still retried.
+    assert is_transient_http_error(raised.value)
+    for credential in CREDENTIALS:
+        assert credential not in _shown(raised)

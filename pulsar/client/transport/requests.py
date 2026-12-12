@@ -76,7 +76,7 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
     """
     if size is None:
         size = os.path.getsize(path) - offset
-    with open(path, "rb") as source:
+    with requests_errors_without_queries(url), open(path, "rb") as source:
         source.seek(offset)
         body = FileRange(source, size)
         # Not following redirects, as the curl transport doesn't: the body can't be
