@@ -8,6 +8,33 @@ History
 ---------------------
 0.16.5.dev0
 ---------------------
+* Acknowledge an AMQP status update only after Galaxy has handled it. If
+  Galaxy's callback raised, for instance on a dead database connection, the
+  update was already acknowledged and recorded as handled, so Pulsar stopped
+  republishing it and the job stayed ``queued`` or ``running`` in Galaxy. A
+  failed update is now republished every ``amqp_ack_republish_time`` until
+  Galaxy handles it. **Note:** an update that fails every time, such as one for
+  a job deleted from Galaxy's database, is now republished and logged each
+  time instead of being dropped once. `Pull Request 601`_
+* Keep HTTP error bodies out of files downloaded with the curl transport.
+  After a transient 5xx, the retry resumed from the size of the error page, so
+  a server that honours ``Range`` (for example an object store behind Galaxy's
+  ``object_store_staging: redirect``) produced a file of the right size that
+  started with the error page. `Pull Request 599`_
+* Leave URL queries, which carry Galaxy's job key or a URL's signature, out of
+  Pulsar's logs and job error messages: errors and log lines of the curl and
+  requests transports, tus upload errors, the staging action descriptions
+  logged on retries, and the warning for a refused output upload (thanks to
+  `@nuwang`_). `Pull Request 600`_
+* Add ``launcher_dir`` to cvmfsexec ``namespace`` mode, so each job's launcher
+  copy, mount root, sockets and default cache can live on node-local disk
+  instead of a shared job directory (thanks to `@dSizovs`_).
+  `Pull Request 598`_
+* Write ``staging_directory`` and ``persistence_directory`` beside the
+  credentials file into the ``app.yml`` that ``pulsar-config`` writes with
+  ``--register-with-galaxy``, ``--login`` or ``--mq --relay-url``. Before, Pulsar
+  fell back to directories relative to where it was started
+  (thanks to `@dSizovs`_). `Pull Request 564`_
 
 
 
@@ -929,6 +956,11 @@ History
 
 
 .. github_links
+.. _Pull Request 601: https://github.com/galaxyproject/pulsar/pull/601
+.. _Pull Request 600: https://github.com/galaxyproject/pulsar/pull/600
+.. _Pull Request 599: https://github.com/galaxyproject/pulsar/pull/599
+.. _Pull Request 598: https://github.com/galaxyproject/pulsar/pull/598
+.. _Pull Request 564: https://github.com/galaxyproject/pulsar/pull/564
 .. _Pull Request 596: https://github.com/galaxyproject/pulsar/pull/596
 .. _Pull Request 595: https://github.com/galaxyproject/pulsar/pull/595
 .. _Pull Request 594: https://github.com/galaxyproject/pulsar/pull/594
