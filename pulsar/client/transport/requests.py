@@ -17,10 +17,14 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
-# Seconds to wait to connect, and for an upload to make progress (bytes sent or the
-# answer after the body), in ``put_file``. Without them a server or proxy that accepts
-# the connection and then stalls blocks postprocessing indefinitely, and the retry
-# never gets to run. Not an overall limit, so a long upload of a large file still works.
+# Seconds without progress before ``put_file`` gives up. Without them a server or proxy
+# that accepts the connection and then stalls blocks postprocessing indefinitely, and
+# the retry never gets to run. Neither is an overall limit, so a long upload of a large
+# file still works. The curl transport allows PUT_STALL_TIMEOUT without progress in
+# either direction. With requests, PUT_CONNECT_TIMEOUT also bounds each send of the
+# body (urllib3 keeps the connect timeout until the body is sent), so a server that
+# stops reading for that long fails the upload, and PUT_STALL_TIMEOUT bounds the wait
+# for the answer after the body.
 PUT_CONNECT_TIMEOUT = 30
 PUT_STALL_TIMEOUT = 300
 
