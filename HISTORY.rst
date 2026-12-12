@@ -6,7 +6,7 @@ History
 .. to_doc
 
 ---------------------
-0.16.5.dev0
+0.16.5 (2026-12-12)
 ---------------------
 * Acknowledge an AMQP status update only after Galaxy has handled it. If
   Galaxy's callback raised, for instance on a dead database connection, the
