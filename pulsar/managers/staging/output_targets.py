@@ -149,6 +149,7 @@ def _validate_target(target: Any, size: int) -> None:
     target_type = target.get("type") if isinstance(target, dict) else None
     if target_type == "put":
         _require_string(target, "url")
+        _require_headers(target)
         return
     if target_type != "multipart":
         raise OutputStagingError(f"Galaxy issued an unknown output target type: {target_type!r}")
@@ -162,6 +163,7 @@ def _validate_target(target: Any, size: int) -> None:
         raise OutputStagingError("A multipart output target has no list of parts.")
     for part in parts:
         _require_string(part, "url")
+        _require_headers(part)
         if not all(_is_int(part.get(field)) for field in ("part_number", "offset", "size")):
             raise OutputStagingError("A part of a multipart output target lacks an integer part_number, offset or size.")
     if len({part["part_number"] for part in parts}) != len(parts):
@@ -178,6 +180,16 @@ def _validate_target(target: Any, size: int) -> None:
 def _require_string(target: Dict[str, Any], field: str) -> None:
     if not isinstance(target.get(field), str):
         raise OutputStagingError(f"An output target has no {field}.")
+
+
+def _require_headers(target: Dict[str, Any]) -> None:
+    headers = target.get("headers")
+    if headers is None:
+        return
+    if not isinstance(headers, dict) or not all(
+        isinstance(name, str) and isinstance(value, str) for name, value in headers.items()
+    ):
+        raise OutputStagingError("An output target's headers are not a mapping of strings.")
 
 
 def _is_int(value: Any) -> bool:
