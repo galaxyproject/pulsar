@@ -118,7 +118,9 @@ def _read_manifest(staging_directory: str, manifest_path: str) -> List[StagedFil
 def _staged_file(staging_directory: str, relative_path: str) -> str:
     """The regular file ``relative_path`` names inside the staging directory, reached without symlinks.
 
-    Pulsar uploads with its own privileges: a job must not be able to name any other file.
+    Pulsar uploads with its own privileges, so the manifest must not name any other file. The
+    upload reopens the file by name, once per part and retry, so a process of the job's user
+    still running after the job could swap a symlink in after this check.
     """
     parts = relative_path.split("/")
     if any(part in ("", ".", "..") for part in parts):
