@@ -571,6 +571,12 @@ def _part(number, offset, size):
             "complete_url": "http://unused.example/complete/1",
             "max_concurrency": 0,
         },
+        {"type": "put", "url": "http://unused.example/objects/1", "headers": "x-amz-acl: private"},
+        {
+            "type": "multipart",
+            "parts": [{**_part(1, 0, 2), "headers": {"x-amz-meta-part": 1}}],
+            "complete_url": "http://unused.example/complete/1",
+        },
     ],
     ids=[
         "put_without_url",
@@ -581,6 +587,8 @@ def _part(number, offset, size):
         "repeated_part_number",
         "no_parts_for_a_non_empty_output",
         "invalid_max_concurrency",
+        "headers_not_a_mapping",
+        "part_header_not_a_string",
     ],
 )
 def test_every_target_is_checked_before_anything_is_uploaded(staging_directory, bad_target):
