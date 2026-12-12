@@ -38,6 +38,7 @@ from urllib.parse import urljoin
 import requests
 
 from pulsar.client.transport import put_file
+from pulsar.client.transport.redact import requests_errors_without_queries
 from pulsar.client.transport.requests import raise_unless_success
 
 if TYPE_CHECKING:
@@ -141,7 +142,9 @@ def _staged_file(staging_directory: str, relative_path: str) -> str:
 
 
 def _request_targets(targets_url: str, files: List[Dict[str, Any]]) -> Any:
-    with requests.post(targets_url, json={"files": files}, timeout=GALAXY_REQUEST_TIMEOUT, allow_redirects=False) as response:
+    with requests_errors_without_queries(targets_url), requests.post(
+        targets_url, json={"files": files}, timeout=GALAXY_REQUEST_TIMEOUT, allow_redirects=False
+    ) as response:
         raise_unless_success(response)
         return response.json().get("targets")
 
@@ -253,5 +256,7 @@ def _upload_part(
 
 
 def _complete(complete_url: str, parts: List[Dict[str, Any]]) -> None:
-    with requests.post(complete_url, json={"parts": parts}, timeout=GALAXY_REQUEST_TIMEOUT, allow_redirects=False) as response:
+    with requests_errors_without_queries(complete_url), requests.post(
+        complete_url, json={"parts": parts}, timeout=GALAXY_REQUEST_TIMEOUT, allow_redirects=False
+    ) as response:
         raise_unless_success(response)

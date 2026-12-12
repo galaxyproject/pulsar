@@ -5,7 +5,9 @@ single PUTs, or multipart uploads completed through Galaxy.
 """
 import json
 import os
+import socket
 import threading
+import traceback
 from typing import (
     Any,
     Callable,
@@ -374,6 +376,54 @@ def test_targets_request_answered_with_a_redirect_fails(staging_directory):
             upload_outputs(staging_directory, f"{server.application_url}/redirect", _executor(), _never_cancelled)
     assert http_status_code(exc_info.value) == 302
     assert galaxy.targets_requests == []
+
+
+# Galaxy signs the URLs it gives Pulsar in their query.
+SIGNED_QUERY = "?exp=1&sig=galaxysignature"
+
+
+def _shown(raised) -> str:
+    """The raised error as a log line with its traceback shows it, the errors it was raised from included."""
+    return "".join(traceback.format_exception(raised.type, raised.value, raised.tb))
+
+
+@pytest.mark.parametrize("path", ["/redirect", "/missing"])
+def test_targets_request_error_names_the_url_but_not_its_signature(staging_directory, path):
+    _stage(staging_directory, {"a.dat": b"x"})
+    with _serve(FakeGalaxy()) as server:
+        with pytest.raises(requests.HTTPError) as raised:
+            upload_outputs(staging_directory, server.application_url + path + SIGNED_QUERY, _executor(), _never_cancelled)
+    assert server.application_url + path in str(raised.value)
+    assert "galaxysignature" not in _shown(raised)
+
+
+def test_targets_request_connection_error_leaves_out_the_signature(staging_directory):
+    _stage(staging_directory, {"a.dat": b"x"})
+    with pytest.raises(requests.ConnectionError) as raised:
+        upload_outputs(staging_directory, _url_nothing_listens_on() + SIGNED_QUERY, _executor(), _never_cancelled)
+    assert "galaxysignature" not in _shown(raised)
+
+
+def test_completion_error_names_the_url_but_not_its_signature(staging_directory):
+    _stage(staging_directory, {"a.dat": b"x"})
+    galaxy = FakeGalaxy()
+    with _serve(galaxy) as server:
+        complete_url = f"{server.application_url}/nowhere/0"
+        galaxy.targets_override = [{
+            "type": "multipart",
+            "parts": [{"part_number": 1, "url": f"{server.application_url}/objects/0?part=1", "offset": 0, "size": 1}],
+            "complete_url": complete_url + SIGNED_QUERY,
+        }]
+        with pytest.raises(requests.HTTPError) as raised:
+            upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), _never_cancelled)
+    assert complete_url in str(raised.value)
+    assert "galaxysignature" not in _shown(raised)
+
+
+def _url_nothing_listens_on() -> str:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return "http://127.0.0.1:%d/api/jobs/1/staging/outputs/targets" % s.getsockname()[1]
 
 
 def test_nothing_is_uploaded_without_a_manifest(staging_directory):

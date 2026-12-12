@@ -131,7 +131,7 @@ def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
             raise PulsarClientTransportError(
                 code=PulsarClientTransportError.NOT_200,
                 transport_code=status_code,
-                transport_message=PUT_FAILED_MESSAGE % (url, status_code),
+                transport_message=PUT_FAILED_MESSAGE % (without_query(url), status_code),
             )
     return response_headers
 
