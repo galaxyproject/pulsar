@@ -8,6 +8,13 @@ History
 ---------------------
 0.16.5.dev0
 ---------------------
+* Upload a job's outputs to targets Galaxy issues, such as presigned object
+  store URLs, so that no object store credentials reach the job. Job configs
+  report an ``object_store_staging_directory`` for the metadata step to write
+  the outputs to, and a launch's ``output_targets_url`` tells postprocessing
+  where to ask for the targets. Uploads are single PUTs or multipart, through a
+  new ``put_file`` transport; a multipart target's parts upload up to its
+  ``max_concurrency`` at once. `Pull Request 572`_
 
 
 
@@ -929,6 +936,7 @@ History
 
 
 .. github_links
+.. _Pull Request 572: https://github.com/galaxyproject/pulsar/pull/572
 .. _Pull Request 596: https://github.com/galaxyproject/pulsar/pull/596
 .. _Pull Request 595: https://github.com/galaxyproject/pulsar/pull/595
 .. _Pull Request 594: https://github.com/galaxyproject/pulsar/pull/594

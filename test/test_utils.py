@@ -2,6 +2,7 @@
 
 import configparser
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -36,6 +37,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    List,
     Optional,
     TypeVar,
 )
@@ -51,6 +53,10 @@ from simplejobfiles.app import JobFilesApp
 from webtest import TestApp
 from webtest.http import StopableWSGIServer
 
+from pulsar.client.transport import (
+    curl as curl_transport,
+    requests as requests_transport,
+)
 from pulsar.managers.base import JobDirectory
 from pulsar.managers.util import drmaa
 from pulsar.tools import ToolBox
@@ -136,6 +142,14 @@ class TestManager:
 def temp_job_directory():
     with temp_directory(prefix="job_") as directory:
         yield JobDirectory(directory, "1")
+
+
+def put_file_implementations():
+    """``put_file`` of each transport available here, as pytest parameters."""
+    implementations = [pytest.param(requests_transport.put_file, id="requests")]
+    if curl_transport.curl_available:
+        implementations.append(pytest.param(curl_transport.put_file, id="curl"))
+    return implementations
 
 
 @contextmanager
@@ -331,6 +345,30 @@ def server_for_test_app(test_app, host=None, port=None):
     # to help (async loop length in code is .5 so this maybe makes some sense?)
     if "TEST_WEBAPP_POST_SHUTDOWN_SLEEP" in environ:
         time.sleep(int(environ.get("TEST_WEBAPP_POST_SHUTDOWN_SLEEP")))
+
+
+@contextmanager
+def silent_server():
+    """The URL of a server that accepts connections and never reads or answers."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    accepted: List[socket.socket] = []
+
+    def accept():
+        try:
+            while True:
+                accepted.append(listener.accept()[0])
+        except OSError:
+            pass
+
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        listener.close()
+        for connection in accepted:
+            connection.close()
 
 
 @contextmanager
