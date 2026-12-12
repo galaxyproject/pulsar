@@ -6,6 +6,12 @@ History
 .. to_doc
 
 ---------------------
+0.16.6.dev0
+---------------------
+
+
+
+---------------------
 0.16.5 (2026-12-12)
 ---------------------
 * Acknowledge an AMQP status update only after Galaxy has handled it. If
