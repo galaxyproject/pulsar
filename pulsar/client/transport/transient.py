@@ -5,6 +5,7 @@ staging actions retry on transient HTTP failures (5xx, 429, connection
 errors) but fail fast on permanent ones (4xx client errors).
 """
 import socket
+import subprocess
 from urllib.error import (
     HTTPError as UrllibHTTPError,
     URLError,
@@ -100,3 +101,30 @@ def is_transient_http_error(exc):
     # filesystem, SSH, and other non-HTTP exceptions that staging actions
     # can raise.
     return True
+
+
+# Statuses a proxy or load balancer answers with when the server behind it is down.
+UNREACHABLE_HTTP_STATUS = frozenset({502, 503, 504})
+
+
+def is_host_unreachable(exc):
+    """Return True if ``exc`` shows the host a transfer talks to is down or unreachable.
+
+    Narrower than :func:`is_transient_http_error`: a filesystem error, a 500 for
+    one bad dataset or a rate limit says nothing about whether the host is up.
+    """
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+        return True
+    status = http_status_code(exc)
+    if status is not None:
+        return status in UNREACHABLE_HTTP_STATUS
+    if isinstance(exc, PulsarClientTransportError):
+        # Every code but NOT_200 is a connection-level failure of curl or urllib.
+        return exc.code != PulsarClientTransportError.NOT_200
+    if isinstance(exc, subprocess.CalledProcessError):
+        # ssh, and rsync and scp over it, exit with 255 when they cannot connect.
+        return exc.returncode == 255
+    # urllib.error.URLError without an HTTP status is connection-level.
+    return isinstance(exc, URLError)

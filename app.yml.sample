@@ -19,6 +19,17 @@
 #    ## unbounded retries.
 #    #preprocess_max_concurrent: 16
 #    #postprocess_max_concurrent: 16
+#    ## Hold staging, instead of failing jobs, while Galaxy is down. While this
+#    ## file exists (default <persistence_directory>/staging_paused) no staging
+#    ## transfer starts: create it before a planned downtime, remove it after.
+#    #staging_pause_file: files/persisted_data/staging_paused
+#    ## After this many consecutive failures of transfers to one host that show
+#    ## it is unreachable (connection errors, timeouts, 502-504), with no success
+#    ## in between, hold all transfers to it, letting one through
+#    ## every staging_circuit_probe_interval seconds until one succeeds. Held
+#    ## transfers do not count against the *_action_max_retries. Unset disables it.
+#    #staging_circuit_failures: 10
+#    #staging_circuit_probe_interval: 60
 #    ## When Pulsar stages an output out itself and the file is missing, it waits
 #    ## 2 seconds and re-reads the directory, up to this many times, in case the
 #    ## host's NFS client has not seen a file a compute node just wrote. Then the

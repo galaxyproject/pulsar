@@ -5,6 +5,7 @@ integration test that proves the predicate fires correctly through
 ``RetryActionExecutor`` lives in ``client_transport_test.py``.
 """
 import socket
+import subprocess
 from urllib.error import (
     HTTPError as UrllibHTTPError,
     URLError,
@@ -15,6 +16,7 @@ import requests
 from pulsar.client.exceptions import PulsarClientTransportError
 from pulsar.client.transport.transient import (
     http_status_code,
+    is_host_unreachable,
     is_transient_http_error,
     TRANSIENT_HTTP_STATUS,
 )
@@ -131,3 +133,39 @@ def test_unknown_exception_defaults_to_transient():
 
     assert is_transient_http_error(SomeOtherError())
     assert is_transient_http_error(OSError("disk hiccup"))
+
+
+def test_connection_failures_show_the_host_is_unreachable():
+    for exc in (
+        ConnectionError(),
+        socket.timeout(),
+        requests.ConnectionError(),
+        requests.Timeout(),
+        URLError("refused"),
+        PulsarClientTransportError(code=PulsarClientTransportError.CONNECTION_REFUSED),
+        PulsarClientTransportError(code=PulsarClientTransportError.UNKNOWN, transport_code=6),
+        subprocess.CalledProcessError(255, ["rsync"]),
+    ):
+        assert is_host_unreachable(exc), exc
+
+
+def test_a_down_upstream_shows_the_host_is_unreachable():
+    for code in (502, 503, 504):
+        assert is_host_unreachable(_requests_http_error(code)), code
+        assert is_host_unreachable(_urllib_http_error(code)), code
+        assert is_host_unreachable(
+            PulsarClientTransportError(code=PulsarClientTransportError.NOT_200, transport_code=code)
+        ), code
+
+
+def test_failures_of_a_reachable_host_or_of_the_job_do_not():
+    for exc in (
+        _requests_http_error(500),
+        _requests_http_error(429),
+        _urllib_http_error(404),
+        PulsarClientTransportError(code=PulsarClientTransportError.NOT_200, transport_code=500),
+        PermissionError("denied"),
+        OSError(28, "No space left on device"),
+        subprocess.CalledProcessError(23, ["rsync"]),
+    ):
+        assert not is_host_unreachable(exc), exc

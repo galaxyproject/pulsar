@@ -57,8 +57,13 @@ def preprocess(
                 description = f"Staging {input_type} '{name}' via {action} to {path}"
                 log.debug(description)
                 action_executor.execute(
-                    lambda action=action, path=path: action.write_to_path(path), "action[%s]" % description
+                    lambda action=action, path=path: action.write_to_path(path),
+                    "action[%s]" % description,
+                    hold=action_executor.hold(action, was_cancelled),
                 )
+                if was_cancelled():
+                    log.info("Exiting preprocessing, job is cancelled")
+                    return
                 if setup_action.get("executable") and not action.shares_source_inode:
                     add_executable_bits(path)
             except Exception as e:

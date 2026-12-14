@@ -15,6 +15,15 @@ History
   where to ask for the targets. Uploads are single PUTs or multipart, through a
   new ``put_file`` transport; a multipart target's parts upload up to its
   ``max_concurrency`` at once. `Pull Request 572`_
+* Hold staging while Galaxy is down instead of failing every job that stages
+  in or out meanwhile. Creating ``<persistence_directory>/staging_paused`` (or
+  the file ``staging_pause_file`` names) pauses all staging until it is
+  removed, and ``staging_circuit_failures`` enables a circuit breaker per host
+  that holds transfers to it after that many consecutive failures showing it
+  is unreachable, probing every ``staging_circuit_probe_interval`` seconds
+  until it is back. Held transfers do not spend their retries. A shutdown now
+  also interrupts a job waiting between staging retries, instead of waiting
+  for the retry, and recovery stages it after the restart.
 
 
 
