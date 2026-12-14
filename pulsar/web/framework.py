@@ -107,8 +107,13 @@ class Controller:
         return access_response
 
     def __build_args(self, func, args, req, environ):
-        args = build_func_args(func, args, req.GET, self._app_args(args, req))
         func_args = inspect.getfullargspec(func).args
+        # Parameters may come in a form body as well as in the query. A
+        # controller taking ``body`` reads the body itself (a file upload), so it gets its
+        # parameters from the query only. Both come after the app's arguments, so a request
+        # cannot replace those.
+        form_args = req.POST if 'body' not in func_args else {}
+        args = build_func_args(func, args, self._app_args(args, req), req.GET, form_args)
 
         for func_arg in func_args:
             if func_arg == "ip":

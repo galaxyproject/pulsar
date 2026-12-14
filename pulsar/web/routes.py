@@ -1,5 +1,6 @@
 import logging
 import os
+from hmac import compare_digest
 from json import loads
 
 from galaxy.util import asbool
@@ -8,6 +9,7 @@ from webob import exc
 from pulsar import __version__ as pulsar_version
 from pulsar.client.action_mapper import path_type
 from pulsar.client.job_directory import verify_is_in_directory
+from pulsar.client.server_interface import PRIVATE_TOKEN_HEADER
 from pulsar.client.util import add_executable_bits
 from pulsar.manager_endpoint_util import (
     setup_job,
@@ -31,8 +33,10 @@ class PulsarController(Controller):
 
     def _check_access(self, req, environ, start_response):
         if req.app.private_token:
-            sent_private_token = req.GET.get("private_token", None)
-            if req.app.private_token != sent_private_token:
+            sent_private_token = req.headers.get(PRIVATE_TOKEN_HEADER) or req.GET.get("private_token", None)
+            if not sent_private_token or not compare_digest(
+                str(req.app.private_token).encode("utf-8"), sent_private_token.encode("utf-8")
+            ):
                 return exc.HTTPUnauthorized()(environ, start_response)
 
     def _app_args(self, args, req):

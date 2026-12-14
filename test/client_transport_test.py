@@ -160,6 +160,24 @@ class _RedirectApp:
         return [b"redirect body"]
 
 
+def test_urllib_does_not_send_headers_to_redirect_target():
+    tokens = []
+
+    def target_app(environ, start_response):
+        tokens.append(environ.get("HTTP_X_PULSAR_PRIVATE_TOKEN"))
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"target"]
+
+    with server_for_test_app(TestApp(target_app)) as target:
+        with server_for_test_app(TestApp(_RedirectApp(target.application_url))) as redirector:
+            response = UrllibTransport().execute(
+                redirector.application_url, headers={"X-Pulsar-Private-Token": "testtoken"}
+            )
+    assert response == b"target"
+    # server_for_test_app polls the server without a token until it is up, so look at every request.
+    assert tokens and not any(tokens)
+
+
 def _assert_get_file_follows_redirect(get_file_impl):
     with files_server() as (server, directory), path_to_get_fixture(directory) as path:
         target = f"{server.application_url}?path={path}"

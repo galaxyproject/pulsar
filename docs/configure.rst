@@ -43,6 +43,14 @@ long random string.
 Once a private token is configured, Galaxy job destinations should include a
 ``private_token`` parameter to authenticate these jobs.
 
+By default the client sends the private token, and the parameters of a job
+(its command line, environment variables and staging configuration), in the
+URL's query string. These can be longer than a web server or proxy in front of
+Pulsar allows for a request line. With ``send_params_in_body: true`` in the job
+destination, the client sends the token in an ``X-Pulsar-Private-Token`` header
+and the job's parameters in the request body instead. This needs Pulsar 0.16.6
+or newer on the server; older servers reject these requests as unauthorized.
+
 Pulsar Web Server
 `````````````````
 

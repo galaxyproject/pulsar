@@ -10,11 +10,19 @@ from urllib.parse import (
     urljoin,
 )
 
-from galaxy.util import unicodify
+from galaxy.util import (
+    asbool,
+    unicodify,
+)
 
 from .util import copy_to_path
 
 log = logging.getLogger(__name__)
+
+PRIVATE_TOKEN_HEADER = "X-Pulsar-Private-Token"
+# Commands whose parameters a client with ``send_params_in_body`` sends as a form body: the
+# launch, which carries the job's command line, environment and staging configuration.
+PARAMS_IN_BODY_COMMANDS = {"submit"}
 
 
 class PulsarInterface(metaclass=ABCMeta):
@@ -98,23 +106,35 @@ class HttpPulsarInterface(PulsarInterface):
             remote_host = "%s/" % remote_host
         self.remote_host = remote_host
         self.private_token = destination_params.get("private_token", None)
+        # Pulsar servers before 0.16.6 read parameters and the token from the query string only.
+        self.send_params_in_body = asbool(destination_params.get("send_params_in_body", False))
 
     def execute(self, command, args=None, data=None, input_path=None, output_path=None):
-        url = self.__build_url(command, args)
-        method = COMMAND_TO_METHOD.get(command)  # Default to GET is no data, POST otherwise
-        response = self.transport.execute(url, method=method, data=data, input_path=input_path, output_path=output_path)
-        return response
-
-    def __build_url(self, command, args):
-        if args is None:
-            args = {}
+        args = dict(args or {})
         path = COMMAND_TO_PATH.get(command, Template(command)).safe_substitute(args)
-        if self.private_token:
+        method = COMMAND_TO_METHOD.get(command)  # Default to GET is no data, POST otherwise
+        headers = {}
+        if self.send_params_in_body:
+            # A job's parameters (command line, environment, staging configuration) can be
+            # longer than the request line limits of web servers and proxies.
+            if self.private_token:
+                headers[PRIVATE_TOKEN_HEADER] = self.private_token
+            if command in PARAMS_IN_BODY_COMMANDS:
+                data = _urlencode(args).encode("utf-8")
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                args = {}
+        elif self.private_token:
             args["private_token"] = self.private_token
-        arg_bytes = {k: unicodify(args[k]).encode('utf-8') for k in args}
-        data = urlencode(arg_bytes)
-        url = self.remote_host + path + "?" + data
-        return url
+        url = self.remote_host + path
+        if args:
+            url += "?" + _urlencode(args)
+        return self.transport.execute(
+            url, method=method, data=data, input_path=input_path, output_path=output_path, headers=headers
+        )
+
+
+def _urlencode(args):
+    return urlencode({k: unicodify(v).encode("utf-8") for k, v in args.items()})
 
 
 class LocalPulsarInterface(PulsarInterface):

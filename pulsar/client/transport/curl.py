@@ -47,7 +47,7 @@ class PycurlTransport:
     def __init__(self, timeout=None, **kwrgs):
         self.timeout = timeout
 
-    def execute(self, url, method=None, data=None, input_path=None, output_path=None):
+    def execute(self, url, method=None, data=None, input_path=None, output_path=None, headers=None):
         buf = _open_output(output_path)
         input_fh = None
         try:
@@ -55,6 +55,8 @@ class PycurlTransport:
                 c.setopt(c.WRITEFUNCTION, buf.write)
                 if method:
                     c.setopt(c.CUSTOMREQUEST, method)
+                if headers:
+                    c.setopt(c.HTTPHEADER, [_header_line(name, value) for name, value in headers.items()])
                 if input_path:
                     input_fh = open(input_path, "rb")
                     c.setopt(c.UPLOAD, 1)

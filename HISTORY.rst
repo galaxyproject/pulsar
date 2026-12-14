@@ -15,7 +15,13 @@ History
   where to ask for the targets. Uploads are single PUTs or multipart, through a
   new ``put_file`` transport; a multipart target's parts upload up to its
   ``max_concurrency`` at once. `Pull Request 572`_
-
+* Accept request parameters in a form body, and the private token in an
+  ``X-Pulsar-Private-Token`` header, as well as in the query string. Set
+  ``send_params_in_body: true`` in a job destination to have the client send
+  a job's launch parameters (command line, environment, staging
+  configuration) in the request body, so long jobs no longer run into the
+  request line limits of web servers and proxies. The server must be 0.16.6
+  or newer. `Pull Request 603`_
 
 
 ---------------------
@@ -971,6 +977,7 @@ History
 .. github_links
 .. _Pull Request 572: https://github.com/galaxyproject/pulsar/pull/572
 .. _Pull Request 601: https://github.com/galaxyproject/pulsar/pull/601
+.. _Pull Request 603: https://github.com/galaxyproject/pulsar/pull/603
 .. _Pull Request 600: https://github.com/galaxyproject/pulsar/pull/600
 .. _Pull Request 599: https://github.com/galaxyproject/pulsar/pull/599
 .. _Pull Request 598: https://github.com/galaxyproject/pulsar/pull/598
