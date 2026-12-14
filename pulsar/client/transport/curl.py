@@ -2,6 +2,7 @@ import io
 import logging
 import os.path
 from contextlib import contextmanager
+from typing import Dict
 
 import requests
 
@@ -16,6 +17,7 @@ try:
 except ImportError:
     curl_available = False
 
+from . import requests as requests_transport
 from .redact import (
     requests_errors_without_queries,
     without_query,
@@ -28,6 +30,7 @@ PYCURL_UNAVAILABLE_MESSAGE = \
 NO_SUCH_FILE_MESSAGE = "Attempt to post file %s to URL %s, but file does not exist."
 POST_FAILED_MESSAGE = "Failed to post_file properly for url %s, remote server returned status code of %s."
 GET_FAILED_MESSAGE = "Failed to get_file properly for url %s, remote server returned status code of %s."
+PUT_FAILED_MESSAGE = "Failed to put_file properly for url %s, remote server returned status code of %s."
 # Bounded explicitly: libcurl before 8.3 follows redirect loops forever by default.
 MAX_REDIRECTS = 5
 # Seconds to wait to connect, and between bytes of the response, when sizing a
@@ -90,6 +93,52 @@ def post_file(url, path):
                 transport_code=status_code,
                 transport_message=POST_FAILED_MESSAGE % (without_query(url), status_code),
             )
+
+
+def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
+    """PUT ``size`` bytes of ``path`` from ``offset`` (by default the rest of the file) to ``url``.
+
+    Sends an exact Content-Length, as presigned object store uploads require, and
+    returns the response headers (lower-cased names), e.g. a part's ETag.
+    """
+    if size is None:
+        size = os.path.getsize(path) - offset
+    response_headers: Dict[str, str] = {}
+
+    def record_header(line: bytes) -> None:
+        name, separator, value = line.decode("iso-8859-1").partition(":")
+        if separator:
+            response_headers[name.strip().lower()] = value.strip()
+
+    with open(path, "rb") as source, _curl_object_for_url(url) as c:
+        source.seek(offset)
+        # Targets come from Galaxy's answer: never let one write to file:// or another scheme.
+        c.setopt(c.PROTOCOLS, pycurl.PROTO_HTTP | pycurl.PROTO_HTTPS)
+        c.setopt(c.UPLOAD, 1)
+        c.setopt(c.READFUNCTION, requests_transport.FileRange(source, size).read)
+        c.setopt(c.INFILESIZE_LARGE, size)
+        # No "Expect: 100-continue": not every server or proxy in front of Galaxy answers it.
+        c.setopt(c.HTTPHEADER, [_header_line(name, value) for name, value in (headers or {}).items()] + ["Expect:"])
+        c.setopt(c.HEADERFUNCTION, record_header)
+        c.setopt(c.WRITEFUNCTION, lambda data: None)
+        c.setopt(c.CONNECTTIMEOUT, requests_transport.PUT_CONNECT_TIMEOUT)
+        # Abort a transfer that moves no bytes in either direction for this long.
+        c.setopt(c.LOW_SPEED_LIMIT, 1)
+        c.setopt(c.LOW_SPEED_TIME, requests_transport.PUT_STALL_TIMEOUT)
+        _perform(c)
+        status_code = int(c.getinfo(HTTP_CODE))
+        if not 200 <= status_code < 300:
+            raise PulsarClientTransportError(
+                code=PulsarClientTransportError.NOT_200,
+                transport_code=status_code,
+                transport_message=PUT_FAILED_MESSAGE % (without_query(url), status_code),
+            )
+    return response_headers
+
+
+def _header_line(name: str, value: str) -> str:
+    # libcurl drops a header written "Name:"; "Name;" sends it with an empty value.
+    return f"{name}: {value}" if value else f"{name};"
 
 
 def get_size(url) -> int:
@@ -237,5 +286,6 @@ def _error_curl_to_pulsar(code):
 __all__ = [
     'PycurlTransport',
     'get_file',
-    'post_file'
+    'post_file',
+    'put_file',
 ]
