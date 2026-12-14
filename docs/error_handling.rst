@@ -307,11 +307,10 @@ sides go through the ``RetryActionExecutor`` with a
 (``pulsar/client/transport/transient.py``):
 
 * **Transient errors are retried** — 408, 425, 429, 500, 502, 503, 504,
-  connection errors, and timeouts, as often as
-  ``preprocess_action_max_retries`` / ``postprocess_action_max_retries``
-  allow. The default, ``-1``, does not retry at all; ``0`` retries
-  indefinitely. Backoff starts at 2 s and grows by 2 s per retry to at
-  most 30 s.
+  connection errors, and timeouts. ``preprocess_action_max_retries`` and
+  ``postprocess_action_max_retries`` set how often. The default, ``-1``,
+  does not retry. ``0`` retries forever. The wait between retries starts
+  at 2 s and grows by 2 s, up to 30 s.
 * **Permanent errors fail the job** — any 4xx other than the rate-limit
   set above (404, 403, 400, etc.) immediately marks the job ``failed``
   with the upstream HTTP body in the captured stderr.
@@ -346,57 +345,41 @@ Configuration knobs (per-manager YAML):
   long or unbounded retries lets jobs stuck on a failing endpoint hold up
   the rest. Queued jobs are left for recovery when Pulsar shuts down.
 * ``staging_pause_file``, ``staging_circuit_failures`` and
-  ``staging_circuit_probe_interval`` hold staging during an outage; see
+  ``staging_circuit_probe_interval`` hold staging during an outage. See
   below.
 
-Riding out a Galaxy outage
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+Galaxy outages
+~~~~~~~~~~~~~~
 
-Retries are counted per transfer (per staged file), so a long outage of
-Galaxy (or of the TUS server outputs are uploaded to) fails every job
-that stages in or out meanwhile, however generous a finite number of
-retries. Two things instead hold staging back until the outage is over,
-without counting against any transfer's retries. A held job keeps its staging slot, and a cancelled one stops
-waiting.
+Each staged file has its own retries. A long Galaxy outage uses them up,
+and the job fails. Pulsar can hold staging until Galaxy is back instead.
+A held transfer does not use its retries.
 
-* **Pausing staging** - create the file ``staging_pause_file`` names
-  (default ``<persistence_directory>/staging_paused``, shared by every
-  manager) before a planned downtime, and remove it afterwards. While it
-  exists no transfer starts, and a transfer that fails meanwhile waits
-  instead of retrying. Jobs that are running are not affected, and
-  Galaxy's own requests to Pulsar are not held. ::
+**Pause file.** Create the file before a planned downtime and remove it
+after. While the file exists, no staging transfer starts. ::
 
-      touch files/persisted_data/staging_paused   # before the downtime
-      rm files/persisted_data/staging_paused      # once Galaxy is back
+    touch files/persisted_data/staging_paused   # before the downtime
+    rm files/persisted_data/staging_paused      # after the downtime
 
-* **A circuit breaker per host** - with ``staging_circuit_failures: N``,
-  after N consecutive failures of transfers to the same host that show it
-  is unreachable (connection errors, timeouts, 502, 503 or 504, or ssh
-  exiting with 255), from whichever jobs, with no successful transfer to
-  it in between, Pulsar holds every transfer to that host. Other transient
-  failures, such as a 500 or a full disk, spend retries as usual and never
-  open the circuit. It lets one transfer through
-  every ``staging_circuit_probe_interval`` seconds (default ``60``) and
-  resumes all of them once one succeeds, or once the host answers with
-  an error that is not transient. Unset (the default) disables the
-  breaker. While it is open, a job waits for as long as the host stays
-  down.
+The default path is ``<persistence_directory>/staging_paused``. Set
+``staging_pause_file`` to use a different file.
 
-  The failures before the circuit opens are ordinary failures and spend
-  retries, so a job fails if its retries run out first. Set
-  ``preprocess_action_max_retries`` and ``postprocess_action_max_retries``
-  to ``0`` (retry forever) or to at least N - 1; Pulsar logs a warning at
-  startup otherwise. Transfers to other hosts are not held, but with
-  ``preprocess_max_concurrent`` or ``postprocess_max_concurrent`` set,
-  held jobs keep their slots, so jobs staging to a host that is up can
-  queue behind them.
+**Circuit breaker.** Set ``staging_circuit_failures: N`` to hold staging
+automatically. After N failed transfers in a row to one host, Pulsar holds
+all transfers to that host. Only failures that show the host is down
+count, for example connection errors, timeouts and 502 to 504. Every
+``staging_circuit_probe_interval`` seconds (default 60), Pulsar tries one
+transfer. When it succeeds, all held transfers continue.
 
-Held jobs log ``Holding ...`` and ``Resuming ...`` at ``INFO`` level, and
-the breaker logs a ``WARNING`` when it opens. Both rely on the outage
-looking transient: if a maintenance page answers with a 4xx other than
-408, 425 or 429, transfers fail at once as described above. A held job,
-or one waiting between retries, stops when Pulsar shuts down and is
-staged again by recovery after the restart.
+The first N failures still use retries. Set
+``preprocess_action_max_retries`` and ``postprocess_action_max_retries`` to
+``0`` or to at least N - 1. Pulsar logs a warning at startup if they are
+lower.
+
+Both methods need the outage to look temporary. If a maintenance page
+returns a permanent error such as 403 or 404, transfers fail at once. If
+Pulsar shuts down, held jobs stop and Pulsar stages them again after the
+restart.
 
 ------------------------------------------------------------------------
 8. Status-update ordering guarantees

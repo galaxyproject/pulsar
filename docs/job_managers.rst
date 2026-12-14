@@ -217,21 +217,14 @@ with ``remote_transfer``. Galaxy's destination parameter of the same name (see
 :doc:`galaxy_conf`) applies only to outputs Galaxy collects with ``copy`` or
 ``hardlink``; setting it in Galaxy does not change Pulsar's checks.
 
-Retries are counted per transfer (per staged file), so a finite number of them
-cannot carry jobs through a long outage of Galaxy. To hold staging instead, until Galaxy is back::
+Each staged file has its own retries, so a long Galaxy outage fails jobs. To
+hold staging until Galaxy is back::
 
     staging_pause_file: /path/to/staging_paused   # default <persistence_directory>/staging_paused
     staging_circuit_failures: 10
     staging_circuit_probe_interval: 60
 
-While the pause file exists no staging transfer starts. With
-``staging_circuit_failures`` set, that many consecutive failures of transfers
-to one host that show it is unreachable (connection errors, timeouts, 502-504), with no success in between, hold every transfer to it,
-letting one through every ``staging_circuit_probe_interval`` seconds until one
-succeeds. Held transfers do not count against the retries above, but the
-failures before the circuit opens do, so set the ``*_action_max_retries`` to
-``0`` or to at least ``staging_circuit_failures - 1``. See
-:doc:`error_handling` for details.
+See :doc:`error_handling` for how these work.
 
 
 .. _DRMAA: http://www.drmaa.org/
