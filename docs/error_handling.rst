@@ -364,6 +364,11 @@ after. While the file exists, no staging transfer starts. ::
 The default path is ``<persistence_directory>/staging_paused``. Set
 ``staging_pause_file`` to use a different file.
 
+Running jobs continue, and can complete as normal while staging
+is paused. Their outputs are staged out when you remove the file. This is
+better than stopping Pulsar during the downtime. While Pulsar is stopped,
+jobs that finish can disappear from the DRM, with no accounting.
+
 **Circuit breaker.** Set ``staging_circuit_failures: N`` to hold staging
 automatically. After N failed transfers in a row to one host, Pulsar holds
 all transfers to that host. Only failures that show the host is down

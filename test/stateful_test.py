@@ -680,7 +680,7 @@ def test_input_staging_waits_out_a_galaxy_outage():
     galaxy = _GalaxyOutage()
     with _proxy(**OUTAGE_OPTIONS) as (proxy, manager), galaxy.serving():
         job_id = _launch_jobs(proxy, _input_staging_launch_config(), 1)[0]
-        wait_for(lambda: galaxy.attempts, "staging to keep probing Galaxy", until=lambda attempts: attempts >= 5)
+        galaxy.wait_for_attempts(5)
         assert proxy.callbacks == []
         assert _preprocessing_job_ids(proxy) == [job_id]
 
@@ -697,7 +697,7 @@ def test_job_killed_while_held_by_a_galaxy_outage_stops_and_leaves_the_others_he
         killed, held = (proxy.setup_job(job_id, "tool1", "1.0.0") for job_id in ("1", "2"))
         for job_id in (killed, held):
             proxy.preprocess_and_launch(job_id, _input_staging_launch_config())
-        wait_for(lambda: galaxy.attempts, "staging to keep probing Galaxy", until=lambda attempts: attempts >= 5)
+        galaxy.wait_for_attempts(5)
 
         proxy.kill(killed)
 
@@ -705,8 +705,7 @@ def test_job_killed_while_held_by_a_galaxy_outage_stops_and_leaves_the_others_he
         assert proxy.get_status(killed) == status.CANCELLED
         assert not manager.job_directory(killed).has_metadata(stateful.JOB_FILE_PREPROCESSED)
         # Its skipped transfer did not close the circuit and let the other job out.
-        attempts = galaxy.attempts
-        wait_for(lambda: galaxy.attempts, "the other job to keep probing", until=lambda now: now > attempts)
+        galaxy.wait_for_attempts(galaxy.attempts + 1)
         assert _preprocessing_job_ids(proxy) == [held]
 
         galaxy.down = False
@@ -718,12 +717,8 @@ def test_job_killed_while_held_by_a_galaxy_outage_stops_and_leaves_the_others_he
 def test_output_staging_waits_out_a_galaxy_outage():
     galaxy = _GalaxyOutage()
     with _proxy(**OUTAGE_OPTIONS) as (proxy, manager), galaxy.serving():
-        job_id = _launch_jobs(proxy, OUTPUT_STAGING_LAUNCH_CONFIG, 1)[0]
-        with open(manager.job_directory(job_id).calculate_path("dataset_2.dat", "output"), "w") as fh:
-            fh.write("output")
-        manager.scripted_status = status.COMPLETE
-        proxy.get_status(job_id)
-        wait_for(lambda: galaxy.attempts, "staging to keep probing Galaxy", until=lambda attempts: attempts >= 5)
+        job_id = _complete_job_with_output(proxy, manager)
+        galaxy.wait_for_attempts(5)
         assert proxy.callbacks == []
 
         galaxy.down = False
@@ -758,7 +753,7 @@ def test_shutdown_leaves_jobs_held_by_a_galaxy_outage_to_recovery():
     with _temporary_app() as app:
         with _proxy(app=app, **OUTAGE_OPTIONS) as (proxy, manager), galaxy.serving():
             job_id = _launch_jobs(proxy, _input_staging_launch_config(), 1)[0]
-            wait_for(lambda: galaxy.attempts, "the circuit to open", until=lambda attempts: attempts >= 2)
+            galaxy.wait_for_attempts(2)
 
             proxy.shutdown()
             _join_staging_threads()
@@ -778,7 +773,7 @@ def test_shutdown_interrupts_the_wait_between_retries():
     with _proxy(preprocess_action_max_retries=5, preprocess_action_interval_start=600) as (proxy, manager), \
             galaxy.serving():
         job_id = _launch_jobs(proxy, _input_staging_launch_config(), 1)[0]
-        wait_for(lambda: galaxy.attempts, "the first attempt")
+        galaxy.wait_for_attempts(1)
 
         proxy.shutdown()
         _join_staging_threads()
@@ -790,12 +785,8 @@ def test_shutdown_leaves_jobs_whose_output_staging_is_held_to_recovery():
     galaxy = _GalaxyOutage()
     with _temporary_app() as app:
         with _proxy(app=app, **OUTAGE_OPTIONS) as (proxy, manager), galaxy.serving():
-            job_id = _launch_jobs(proxy, OUTPUT_STAGING_LAUNCH_CONFIG, 1)[0]
-            with open(manager.job_directory(job_id).calculate_path("dataset_2.dat", "output"), "w") as fh:
-                fh.write("output")
-            manager.scripted_status = status.COMPLETE
-            proxy.get_status(job_id)
-            wait_for(lambda: galaxy.attempts, "the circuit to open", until=lambda attempts: attempts >= 2)
+            job_id = _complete_job_with_output(proxy, manager)
+            galaxy.wait_for_attempts(2)
 
             proxy.shutdown()
             _join_staging_threads()
@@ -1042,6 +1033,15 @@ def _galaxy_responds(status_code):
         yield
 
 
+def _complete_job_with_output(proxy, manager):
+    job_id = _launch_jobs(proxy, OUTPUT_STAGING_LAUNCH_CONFIG, 1)[0]
+    with open(manager.job_directory(job_id).calculate_path("dataset_2.dat", "output"), "w") as fh:
+        fh.write("output")
+    manager.scripted_status = status.COMPLETE
+    proxy.get_status(job_id)
+    return job_id
+
+
 class _GalaxyOutage:
     """Galaxy's job files API, unreachable until the test brings it back."""
 
@@ -1055,6 +1055,9 @@ class _GalaxyOutage:
         with mock.patch.object(action_mapper, "get_file", self._get_file), \
                 mock.patch.object(action_mapper, "post_file", self._post_file):
             yield
+
+    def wait_for_attempts(self, attempts):
+        wait_for(lambda: self.attempts, f"{attempts} transfer attempts", until=lambda now: now >= attempts)
 
     def _reachable(self, url):
         self.attempts += 1
