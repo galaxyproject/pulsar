@@ -29,6 +29,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    NamedTuple,
     Optional,
     Tuple,
     TYPE_CHECKING,
@@ -55,10 +56,22 @@ GALAXY_REQUEST_TIMEOUT = (30, 300)
 
 # A staged file: its path, size and the manifest record describing it to Galaxy.
 StagedFile = Tuple[str, int, Dict[str, Any]]
+# Runs a request, given its URL, the request and a description. See ``_execute``.
+Execute = Callable[[str, Callable[[], Any], str], Any]
 
 
 class OutputStagingError(Exception):
     """The staged outputs, or the targets Galaxy issued for them, cannot be uploaded as described."""
+
+
+class _JobCancelled(Exception):
+    """The job was cancelled, so the rest of its uploads are skipped."""
+
+
+class _Request(NamedTuple):
+    """Names a request's host to the executor's gate, as a staging action's ``url`` does."""
+
+    url: str
 
 
 def upload_outputs(
@@ -85,17 +98,44 @@ def upload_outputs(
     staged = _read_manifest(staging_directory, manifest_path)
     if not staged or was_cancelled():
         return
+    execute = partial(_execute, action_executor, was_cancelled)
+    try:
+        _upload_staged(staged, targets_url, execute, metrics)
+    except _JobCancelled:
+        log.info("Skipped uploading outputs, job is cancelled")
+
+
+def _execute(
+    action_executor: "RetryActionExecutor",
+    was_cancelled: Callable[[], Optional[bool]],
+    url: str,
+    request: Callable[[], Any],
+    description: str,
+) -> Any:
+    """Run ``request``, retrying it, and holding it while staging to the host of ``url`` is held.
+
+    That host is Galaxy or, for an upload to a presigned URL, the object store: each is held
+    for its own outages only. Raises ``_JobCancelled`` once the job is cancelled, also if it
+    was held at the time.
+    """
+    result = action_executor.execute(request, description, hold=action_executor.hold(_Request(url), was_cancelled))
+    if was_cancelled():
+        # The executor may have skipped the request, leaving no result to go on with.
+        raise _JobCancelled()
+    return result
+
+
+def _upload_staged(
+    staged: List[StagedFile], targets_url: str, execute: Execute, metrics: Optional["TransferMetrics"]
+) -> None:
     files = [{**record, "size": size} for _, size, record in staged]
-    targets = action_executor.execute(partial(_request_targets, targets_url, files), "requesting output targets")
+    targets = execute(targets_url, partial(_request_targets, targets_url, files), "requesting output targets")
     if not isinstance(targets, list) or len(targets) != len(staged):
         raise OutputStagingError("Galaxy did not issue one target per staged output.")
     for (_, size, _), target in zip(staged, targets):
         _validate_target(target, size)
     for (path, size, _), target in zip(staged, targets):
-        if was_cancelled():
-            log.info("Skipped uploading outputs, job is cancelled")
-            return
-        _upload(path, size, target, targets_url, action_executor)
+        _upload(path, size, target, targets_url, execute)
         if metrics is not None:
             metrics.record_file(path)
 
@@ -201,26 +241,24 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _upload(
-    path: str, size: int, target: Dict[str, Any], targets_url: str, action_executor: "RetryActionExecutor"
-) -> None:
+def _upload(path: str, size: int, target: Dict[str, Any], targets_url: str, execute: Execute) -> None:
     if target["type"] == "put":
         url = urljoin(targets_url, target["url"])
         upload = partial(put_file, url, path, size=size, headers=target.get("headers"))
-        action_executor.execute(upload, f"uploading {path}")
+        execute(url, upload, f"uploading {path}")
         return
     parts = target["parts"]
-    etags = _upload_parts(path, parts, targets_url, action_executor, target.get("max_concurrency", 1))
+    etags = _upload_parts(path, parts, targets_url, execute, target.get("max_concurrency", 1))
     completed = [{"part_number": part["part_number"], "etag": etags[part["part_number"]]} for part in parts]
     complete_url = urljoin(targets_url, target["complete_url"])
-    action_executor.execute(partial(_complete, complete_url, completed), f"completing the upload of {path}")
+    execute(complete_url, partial(_complete, complete_url, completed), f"completing the upload of {path}")
 
 
 def _upload_parts(
     path: str,
     parts: List[Dict[str, Any]],
     targets_url: str,
-    action_executor: "RetryActionExecutor",
+    execute: Execute,
     max_concurrency: int,
 ) -> Dict[int, Optional[str]]:
     """PUT the parts, up to ``max_concurrency`` at once, and return each part's ETag by part number.
@@ -235,7 +273,7 @@ def _upload_parts(
 
         def start(count: int) -> None:
             for part in islice(not_started, count):
-                running[pool.submit(_upload_part, path, part, targets_url, action_executor)] = part
+                running[pool.submit(_upload_part, path, part, targets_url, execute)] = part
 
         start(max_concurrency)
         while running:
@@ -246,12 +284,10 @@ def _upload_parts(
     return etags
 
 
-def _upload_part(
-    path: str, part: Dict[str, Any], targets_url: str, action_executor: "RetryActionExecutor"
-) -> Optional[str]:
+def _upload_part(path: str, part: Dict[str, Any], targets_url: str, execute: Execute) -> Optional[str]:
     url = urljoin(targets_url, part["url"])
     upload_part = partial(put_file, url, path, offset=part["offset"], size=part["size"], headers=part.get("headers"))
-    response_headers = action_executor.execute(upload_part, f"uploading part {part['part_number']} of {path}")
+    response_headers = execute(url, upload_part, f"uploading part {part['part_number']} of {path}")
     return response_headers.get("etag")
 
 

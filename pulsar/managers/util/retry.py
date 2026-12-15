@@ -1,6 +1,14 @@
 import logging
-from itertools import count
 from time import sleep
+from typing import (
+    Optional,
+    TYPE_CHECKING,
+)
+
+from typing_extensions import Protocol
+
+if TYPE_CHECKING:
+    from pulsar.managers.staging.gate import StagingGate
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +28,47 @@ DEFAULT_SHOULD_RETRY = _always_retry
 DEFAULT_DESCRIPTION = "action"
 
 
+class Hold(Protocol):
+    """Asked by the retry loop around each attempt, such as a ``StagingGate.hold``."""
+
+    def wait(self, description: Optional[str] = None) -> bool:
+        """Wait until the next attempt may go ahead; false to skip it and return ``None``."""
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep between retries."""
+
+    def failed(self, exc: BaseException) -> bool:
+        """Note a retryable failure; true to wait again without spending a retry."""
+
+    def refused(self) -> None:
+        """Note that the attempt failed with a permanent error, which is an answer."""
+
+    def succeeded(self) -> None:
+        """Note that the attempt returned."""
+
+
+class NoHold:
+    """Lets every attempt go ahead."""
+
+    def wait(self, description: Optional[str] = None) -> bool:
+        return True
+
+    def sleep(self, seconds: float) -> None:
+        sleep(seconds)
+
+    def failed(self, exc: BaseException) -> bool:
+        return False
+
+    def refused(self) -> None:
+        pass
+
+    def succeeded(self) -> None:
+        pass
+
+
+NO_HOLD = NoHold()
+
+
 class RetryActionExecutor:
 
     def __init__(self, **kwds):
@@ -34,10 +83,25 @@ class RetryActionExecutor:
         self.errback = kwds.get("errback", self.__default_errback)
         self.catch = kwds.get("catch", DEFAULT_CATCH)
         self.should_retry = kwds.get("should_retry", DEFAULT_SHOULD_RETRY)
+        # A StagingGate, which holds staging while it is paused or its host is down.
+        self.gate: Optional[StagingGate] = kwds.get("gate")
 
         self.default_description = kwds.get("description", DEFAULT_DESCRIPTION)
 
-    def execute(self, action, description=None):
+    def hold(self, staging_action, was_cancelled=None) -> Hold:
+        """What holds the attempts at transferring ``staging_action``, to pass to :meth:`execute`."""
+        if self.gate is None:
+            return NO_HOLD
+        return self.gate.hold(staging_action, was_cancelled)
+
+    def execute(self, action, description=None, hold: Optional[Hold] = None):
+        """Run ``action``, retrying it if it fails, and asking ``hold`` around each attempt.
+
+        Without a ``hold``, the executor's gate still holds the attempts while staging
+        is paused and interrupts them on shutdown.
+        """
+        if hold is None:
+            hold = self.hold(None)
         def on_error(exc, intervals, retries, interval=0):
             interval = next(intervals)
             if self.errback:
@@ -56,6 +120,8 @@ class RetryActionExecutor:
             interval_max=self.interval_max,
             errback=on_error,
             should_retry=self.should_retry,
+            hold=hold,
+            description=description,
         )
 
     def __default_errback(self, exc, interval, description=None):
@@ -82,6 +148,8 @@ def _retry_over_time(
     interval_step=2,
     interval_max=30,
     should_retry=DEFAULT_SHOULD_RETRY,
+    hold: Hold = NO_HOLD,
+    description=None,
 ):
     """Retry the function over and over until max retries is exceeded.
 
@@ -104,18 +172,28 @@ def _retry_over_time(
         caught exception. If it returns False the exception is re-raised
         immediately without sleeping. Defaults to retrying on every caught
         exception.
+    :keyword hold: A :class:`NoHold` or ``StagingGate.hold``, asked around each
+        attempt. Failures while it holds attempts do not count against ``max_retries``.
 
     """
     retries = 0
     interval_range = __fxrange(
         interval_start, interval_max + interval_start, interval_step, repeatlast=True
     )
-    for retries in count():
+    while True:
+        if not hold.wait(description):
+            # The job was cancelled: nothing to transfer.
+            return None
         try:
-            return fun(*args, **kwargs)
+            result = fun(*args, **kwargs)
         except catch as exc:
             if not should_retry(exc):
+                hold.refused()
                 raise
+            if hold.failed(exc):
+                # Staging is paused or the target is down: wait in the hold, however
+                # long that takes, instead of spending a retry.
+                continue
             if max_retries and retries >= max_retries:
                 raise
             tts = float(
@@ -123,8 +201,12 @@ def _retry_over_time(
                 if errback
                 else next(interval_range)
             )
+            retries += 1
             if tts:
-                sleep(tts)
+                hold.sleep(tts)
+        else:
+            hold.succeeded()
+            return result
 
 
 def __fxrange(start=1.0, stop=None, step=1.0, repeatlast=False):

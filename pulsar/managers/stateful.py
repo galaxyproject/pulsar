@@ -50,6 +50,12 @@ from .staging import (
     preprocess,
 )
 from .staging.failure import StagingFailure
+from .staging.gate import (
+    DEFAULT_PAUSE_FILE_NAME,
+    DEFAULT_PROBE_INTERVAL,
+    StagingGate,
+    StagingInterrupted,
+)
 
 if TYPE_CHECKING:
     from pulsar.managers.base import (
@@ -115,20 +121,26 @@ class StatefulManagerProxy(ManagerProxy):
         postprocess_retry_action_kwds = filter_destination_params(
             manager_options, "postprocess_action_"
         )
-        preprocess_retry_action_kwds.setdefault("should_retry", is_transient_http_error)
-        postprocess_retry_action_kwds.setdefault("should_retry", is_transient_http_error)
+        self.__slot_poll_interval = float(
+            manager_options.get("staging_slot_poll_interval", DEFAULT_STAGING_SLOT_POLL_INTERVAL)
+        )
+        self.__staging_gate = _staging_gate(manager, manager_options, self.__slot_poll_interval)
+        for retry_action_kwds in (preprocess_retry_action_kwds, postprocess_retry_action_kwds):
+            retry_action_kwds.setdefault("should_retry", is_transient_http_error)
+            retry_action_kwds["gate"] = self.__staging_gate
         self.__preprocess_action_executor = RetryActionExecutor(
             **preprocess_retry_action_kwds
         )
         self.__postprocess_action_executor = RetryActionExecutor(
             **postprocess_retry_action_kwds
         )
+        _warn_if_retries_end_before_the_circuit_opens(
+            self.__staging_gate,
+            preprocess=self.__preprocess_action_executor,
+            postprocess=self.__postprocess_action_executor,
+        )
         self.__preprocess_slots = _staging_slots(manager_options, "preprocess_max_concurrent")
         self.__postprocess_slots = _staging_slots(manager_options, "postprocess_max_concurrent")
-        self.__shutting_down = threading.Event()
-        self.__slot_poll_interval = float(
-            manager_options.get("staging_slot_poll_interval", DEFAULT_STAGING_SLOT_POLL_INTERVAL)
-        )
         self.__output_collection_retries = _output_collection_retries(manager_options)
         self.min_polling_interval = dt.timedelta(0, min_polling_interval)
         self.active_jobs = ActiveJobs.from_manager(manager)
@@ -256,7 +268,7 @@ class StatefulManagerProxy(ManagerProxy):
                         )
                 setup_config = staging_config.get("setup", [])
                 with _staging_slot(
-                    self.__preprocess_slots, "preprocess", job_id, self.__shutting_down, was_cancelled, self.__slot_poll_interval
+                    self.__preprocess_slots, "preprocess", job_id, self.__staging_gate, was_cancelled, self.__slot_poll_interval
                 ):
                     preprocess(
                         job_directory,
@@ -297,7 +309,7 @@ class StatefulManagerProxy(ManagerProxy):
             with job_directory.lock("status"):
                 job_directory.store_metadata(JOB_FILE_PREPROCESSED, True)
             self.active_jobs.activate_job(job_id)
-        except _StagingInterrupted:
+        except StagingInterrupted:
             # Must not launch, and stays indexed so recovery stages it after the restart.
             log.info("Pulsar is shutting down, leaving job %s to preprocess on restart", job_id)
         except Exception as e:
@@ -479,7 +491,7 @@ class StatefulManagerProxy(ManagerProxy):
             try:
                 self._finish_live_output(job_id)
                 with _staging_slot(
-                    self.__postprocess_slots, "postprocess", job_id, self.__shutting_down, was_cancelled, self.__slot_poll_interval
+                    self.__postprocess_slots, "postprocess", job_id, self.__staging_gate, was_cancelled, self.__slot_poll_interval
                 ):
                     output_collection_retries = self.__output_collection_retries
                     if _tool_failed(self._proxied_manager, job_id):
@@ -492,7 +504,7 @@ class StatefulManagerProxy(ManagerProxy):
                         output_collection_retries=output_collection_retries,
                     )
                 postprocess_success = True
-            except _StagingInterrupted:
+            except StagingInterrupted:
                 # No outcome to record: the job stays indexed and recovery stages it after the restart.
                 log.info("Pulsar is shutting down, leaving job %s to postprocess on restart", job_id)
                 return
@@ -546,7 +558,7 @@ class StatefulManagerProxy(ManagerProxy):
             self._proxied_manager._record_cancel(job_id)
 
     def shutdown(self, timeout: Optional[float] = None) -> None:
-        self.__shutting_down.set()
+        self.__staging_gate.stop()
         if self.__monitor:
             try:
                 self.__monitor.shutdown(timeout)
@@ -793,10 +805,6 @@ class ManagerMonitor:
         self.stateful_manager.get_status(active_job_id)
 
 
-class _StagingInterrupted(Exception):
-    """Pulsar started shutting down while a job was queued for a staging slot."""
-
-
 def _tool_failed(manager, job_id: str) -> bool:
     """True only for a recorded non-zero exit code; a missing one may just be NFS lag."""
     try:
@@ -812,6 +820,44 @@ def _output_collection_retries(manager_options: Dict[str, Any]) -> int:
     if retries < 0:
         raise ValueError(f"output_collection_retries must be 0 or more, not {value!r}")
     return retries
+
+
+def _staging_gate(
+    manager: "BaseManager", manager_options: Dict[str, Any], poll_interval: float
+) -> StagingGate:
+    pause_file = manager_options.get("staging_pause_file")
+    if pause_file is None and manager.persistence_directory:
+        pause_file = os.path.join(manager.persistence_directory, DEFAULT_PAUSE_FILE_NAME)
+    failure_threshold = manager_options.get("staging_circuit_failures")
+    return StagingGate(
+        pause_file=pause_file,
+        failure_threshold=None if failure_threshold is None else int(failure_threshold),
+        probe_interval=float(
+            manager_options.get("staging_circuit_probe_interval", DEFAULT_PROBE_INTERVAL)
+        ),
+        poll_interval=poll_interval,
+    )
+
+
+def _warn_if_retries_end_before_the_circuit_opens(
+    gate: StagingGate, **executors: RetryActionExecutor
+) -> None:
+    """Failures before the circuit opens spend retries; a job alone needs enough to open it."""
+    threshold = gate.failure_threshold
+    if threshold is None:
+        return
+    for phase, executor in executors.items():
+        # None retries forever, and a negative number not at all.
+        if executor.max_retries is not None and max(executor.max_retries, 0) < threshold - 1:
+            log.warning(
+                "%s_action_max_retries is %s, so a job staging alone fails before "
+                "staging_circuit_failures (%s) failures open the circuit; set it to 0 "
+                "(retry forever) or at least %s",
+                phase,
+                executor.max_retries,
+                threshold,
+                threshold - 1,
+            )
 
 
 def _staging_slots(
@@ -833,7 +879,7 @@ def _staging_slot(
     slots: Optional[threading.BoundedSemaphore],
     action: str,
     job_id: str,
-    shutting_down: threading.Event,
+    gate: StagingGate,
     was_cancelled: Callable[[], Optional[bool]],
     poll_interval: float,
 ) -> Generator[None, None, None]:
@@ -843,8 +889,8 @@ def _staging_slot(
     preprocessing/postprocessing; only the transfers themselves wait.
 
     A cancelled job stops queueing and enters the block without a slot, since
-    staging transfers nothing once the job is cancelled. On shutdown, raises
-    :class:`_StagingInterrupted` instead of letting a queued job start.
+    staging transfers nothing once the job is cancelled. Once ``gate`` stops for a shutdown, raises
+    :class:`StagingInterrupted` instead of letting a queued job start.
     """
     if slots is None:
         yield
@@ -853,11 +899,11 @@ def _staging_slot(
     acquired = slots.acquire(blocking=False)
     if not acquired:
         log.info("[action=%s]-[job=%s] waiting for a staging slot", action, job_id)
-    while not acquired and not shutting_down.is_set() and not was_cancelled():
+    while not acquired and not gate.stopping() and not was_cancelled():
         acquired = slots.acquire(timeout=poll_interval)
     try:
-        if shutting_down.is_set():
-            raise _StagingInterrupted()
+        if gate.stopping():
+            raise StagingInterrupted()
         yield
     finally:
         if acquired:

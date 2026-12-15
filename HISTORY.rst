@@ -21,6 +21,10 @@ History
   applied, over the manager's ``job_*`` options, and submission fails if the
   scheduler rejects it. Set ``native_specification`` on the manager to ignore
   what Galaxy sends. `Pull Request 560`_
+* Hold staging during a Galaxy outage instead of failing jobs. Staging stops
+  while ``<persistence_directory>/staging_paused`` exists. The new
+  ``staging_circuit_failures`` option holds transfers to a host that is down.
+  Held transfers do not use their retries. `Pull Request 602`_
 
 
 
@@ -975,6 +979,7 @@ History
 
 
 .. github_links
+.. _Pull Request 602: https://github.com/galaxyproject/pulsar/pull/602
 .. _Pull Request 560: https://github.com/galaxyproject/pulsar/pull/560
 .. _Pull Request 572: https://github.com/galaxyproject/pulsar/pull/572
 .. _Pull Request 601: https://github.com/galaxyproject/pulsar/pull/601

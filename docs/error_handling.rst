@@ -307,8 +307,10 @@ sides go through the ``RetryActionExecutor`` with a
 (``pulsar/client/transport/transient.py``):
 
 * **Transient errors are retried** — 408, 425, 429, 500, 502, 503, 504,
-  connection errors, and timeouts. Default policy retries indefinitely
-  with bounded backoff (start 2 s, step 2 s, max 30 s).
+  connection errors, and timeouts. ``preprocess_action_max_retries`` and
+  ``postprocess_action_max_retries`` set how often. The default, ``-1``,
+  does not retry. ``0`` retries forever. The wait between retries starts
+  at 2 s and grows by 2 s, up to 30 s.
 * **Permanent errors fail the job** — any 4xx other than the rate-limit
   set above (404, 403, 400, etc.) immediately marks the job ``failed``
   with the upstream HTTP body in the captured stderr.
@@ -342,6 +344,49 @@ Configuration knobs (per-manager YAML):
   keeps its slot while it backs off between retries, so a cap combined with
   long or unbounded retries lets jobs stuck on a failing endpoint hold up
   the rest. Queued jobs are left for recovery when Pulsar shuts down.
+* ``staging_pause_file``, ``staging_circuit_failures`` and
+  ``staging_circuit_probe_interval`` hold staging during an outage. See
+  below.
+
+Galaxy outages
+~~~~~~~~~~~~~~
+
+Each staged file has its own retries. A long Galaxy outage uses them up,
+and the job fails. Pulsar can hold staging until Galaxy is back instead.
+A held transfer does not use its retries.
+
+**Pause file.** Create the file before a planned downtime and remove it
+after. While the file exists, no staging transfer starts. ::
+
+    touch files/persisted_data/staging_paused   # before the downtime
+    rm files/persisted_data/staging_paused      # after the downtime
+
+The default path is ``<persistence_directory>/staging_paused``. Set
+``staging_pause_file`` to use a different file.
+
+Running jobs continue, and can complete as normal while staging
+is paused. Their outputs are staged out when you remove the file. This is
+better than stopping Pulsar during the downtime. While Pulsar is stopped,
+jobs that finish can disappear from the DRM, with no accounting.
+
+**Circuit breaker.** Set ``staging_circuit_failures: N`` to hold staging
+automatically. After N failed transfers in a row to one host, Pulsar holds
+all transfers to that host. Only failures that show the host is down
+count, for example connection errors, timeouts and 502 to 504. Every
+``staging_circuit_probe_interval`` seconds (default 60), Pulsar tries one
+transfer. When it succeeds, all held transfers continue. Outputs that
+Pulsar uploads straight to an object store count for the object store's
+host, not for Galaxy.
+
+The first N failures still use retries. Set
+``preprocess_action_max_retries`` and ``postprocess_action_max_retries`` to
+``0`` or to at least N - 1. Pulsar logs a warning at startup if they are
+lower.
+
+Both methods need the outage to look temporary. If a maintenance page
+returns a permanent error such as 403 or 404, transfers fail at once. If
+Pulsar shuts down, held jobs stop and Pulsar stages them again after the
+restart.
 
 ------------------------------------------------------------------------
 8. Status-update ordering guarantees
@@ -414,6 +459,7 @@ Pulsar SIGKILL during output staging               ``-postprocessing-jobs/`` rec
 Pulsar SIGKILL after publish, before outbox clear  outbox replay on restart              ``Outbox ... has N pending messages to retry`` warning
 Galaxy 5xx during input download                   transient retry                       ``Failed to execute action[...], retrying`` info logs
 Galaxy 4xx during input download                   fail-fast, ``failed`` reported        single ``failed`` status; HTTP body in job stderr
+Galaxy down for hours during staging               pause file or circuit breaker         ``Holding ...`` info logs; jobs stage once Galaxy is back
 Galaxy unreachable during status_update            outbox holds, broker buffers          same as broker outage from Pulsar's perspective
 Both Pulsar and broker restart together            outbox (+ durable queues if enabled)  everything resumes once both are up; ordering preserved
 =================================================  ====================================  ===========================================================================

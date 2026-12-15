@@ -238,6 +238,15 @@ with ``remote_transfer``. Galaxy's destination parameter of the same name (see
 :doc:`galaxy_conf`) applies only to outputs Galaxy collects with ``copy`` or
 ``hardlink``; setting it in Galaxy does not change Pulsar's checks.
 
+Each staged file has its own retries, so a long Galaxy outage fails jobs. To
+hold staging until Galaxy is back::
+
+    staging_pause_file: /path/to/staging_paused   # default <persistence_directory>/staging_paused
+    staging_circuit_failures: 10
+    staging_circuit_probe_interval: 60
+
+See :doc:`error_handling` for how these work.
+
 
 .. _DRMAA: http://www.drmaa.org/
 .. _Condor: http://research.cs.wisc.edu/htcondor/
