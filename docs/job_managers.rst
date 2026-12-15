@@ -121,6 +121,27 @@ Pulsar can manage jobs via command-line execution of ``qsub``, ``qdel``,
 ``job_plugin`` can also be ``Slurm`` (to use ``srun``, etc...) or
 ``SlurmTorque`` (to use the Slurm variant of ``qsub``, etc...).
 
+Galaxy can size each job by setting ``submit_native_specification`` on the
+destination, for example ``--partition=long --cpus-per-task=4 --mem=20G``.
+Pulsar adds these arguments to the submit command (``sbatch``, ``qsub`` or
+``bsub``), so they must be ones that command accepts. Quotes group words, as in
+``--comment='two words'``, but nothing else is interpreted by a shell: ``$HOME``
+is passed on as written.
+
+Arguments on the command line take precedence over the directives Pulsar writes
+to the job script from ``job_*`` options such as ``job_partition``. To not let
+Galaxy choose, set ``native_specification`` on the manager. It is then used for
+every job instead of what Galaxy sends, and an empty value leaves just the
+``job_*`` options.
+
+::
+
+    managers:
+      _default_:
+        type: queued_cli
+        job_plugin: Slurm
+        native_specification: "--partition=galaxy --time=1-0"
+
 Pulsar can also login into a remote host before executing these commands if
 the job manager is not accessible from the Pulsar host.
 

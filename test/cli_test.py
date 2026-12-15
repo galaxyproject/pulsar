@@ -21,6 +21,9 @@ def test_torque_cli():
     command = job.submit("/tmp/path/test.sh")
     assert command == "qsub /tmp/path/test.sh"
 
+    command = job.submit("/tmp/path/test.sh", native_specification="-l nodes=1:ppn=4")
+    assert command == "qsub -l nodes=1:ppn=4 /tmp/path/test.sh"
+
     command = job.delete("5")
     assert command == "qdel 5"
 
@@ -54,6 +57,9 @@ def test_slurm_cli():
     command = job.submit("/tmp/path/test.sh")
     assert command == "sbatch /tmp/path/test.sh"
 
+    command = job.submit("/tmp/path/test.sh", native_specification="--partition=milan --mem=20G -t 4-0")
+    assert command == "sbatch --partition=milan --mem=20G -t 4-0 /tmp/path/test.sh"
+
     command = job.get_status()
     assert command == '''squeue -a -o '%A %t\''''
 
@@ -79,6 +85,17 @@ def test_slurm_cli():
 
     status = job.parse_single_status("JOBID ST\n26 F\n", "26", _NoAccountingShell())
     assert status == "failed"
+
+
+def test_lsf_cli_submit():
+    job = __build_job_interface({"plugin": "LSF"})
+    parse_job_id = "| awk '{ print $2}' | sed 's/[<>]//g'"
+
+    command = job.submit("/tmp/path/test.sh")
+    assert command == f"bsub </tmp/path/test.sh {parse_job_id}"
+
+    command = job.submit("/tmp/path/test.sh", native_specification='-q long -R "rusage[mem=4096]"')
+    assert command == f"bsub -q long -R 'rusage[mem=4096]' </tmp/path/test.sh {parse_job_id}"
 
 
 def test_slurm_torque():
