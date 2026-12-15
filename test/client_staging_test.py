@@ -38,6 +38,7 @@ from pulsar.client.test.check import MockTool
 from pulsar.client.test.test_common import write_config
 from pulsar.managers.base import JobDirectory
 from pulsar.managers.staging.pre import preprocess
+from pulsar.managers.util.retry import RetryActionExecutor
 from .test_utils import (
     files_server,
     server_for_test_app,
@@ -321,7 +322,7 @@ class TestStager(TempDirectoryTestCase):
             preprocess(
                 job_directory,
                 self.client.launched_remote_staging["setup"],
-                SimpleNamespace(execute=lambda action, description: action()),
+                RetryActionExecutor(),
                 was_cancelled=lambda: False,
             )
 

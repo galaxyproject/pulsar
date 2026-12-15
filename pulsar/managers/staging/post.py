@@ -221,7 +221,11 @@ class PulsarServerOutputCollector:
         try:
             if action.staging_needed:
                 self._wait_for_output(pulsar_path)
-            transferred = self.action_executor.execute(action_if_not_cancelled, description)
+            transferred = self.action_executor.execute(
+                action_if_not_cancelled,
+                description,
+                hold=self.action_executor.hold(action, self.was_cancelled),
+            )
         except Exception as e:
             self._transfer_errors.append((name, e))
             raise

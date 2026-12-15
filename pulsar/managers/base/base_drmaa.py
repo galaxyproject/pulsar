@@ -25,12 +25,13 @@ except (OSError, ImportError, RuntimeError):
         JobState = None
 
 from pulsar.managers import status
-from .external import ExternalBaseManager
+from .external import (
+    ExternalBaseManager,
+    IGNORE_SUBMISSION_SPEC_MESSAGE,
+)
 from ..util.drmaa import DrmaaSessionFactory
 
 log = logging.getLogger(__name__)
-
-IGNORE_SUBMISSION_SPEC_MESSAGE = "Submission received native_specification but being overridden by manager specification."
 
 
 DrmaaJobStateLiteral = Literal[

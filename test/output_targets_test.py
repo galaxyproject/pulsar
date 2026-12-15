@@ -26,6 +26,10 @@ from pulsar.client.transport.transient import http_status_code
 from pulsar.managers.base import JobDirectory
 from pulsar.managers.staging import output_targets
 from pulsar.managers.staging.failure import StagingFailure
+from pulsar.managers.staging.gate import (
+    staging_target,
+    StagingGate,
+)
 from pulsar.managers.staging.metrics import (
     POSTPROCESS,
     transfer_metrics_file_name,
@@ -42,6 +46,7 @@ from .test_utils import (
     server_for_test_app,
     silent_server,
     temp_directory,
+    wait_for,
 )
 
 
@@ -544,6 +549,105 @@ def test_uploads_stop_once_the_job_is_cancelled(staging_directory):
         # Cancelled once the first output has landed.
         upload_outputs(staging_directory, f"{server.application_url}/targets", _executor(), lambda: bool(galaxy.objects))
     assert galaxy.objects == {"0": b"first"}
+
+
+class _Upload:
+    """``upload_outputs`` on its own thread, so that a held upload cannot hang the tests."""
+
+    def __init__(self, staging_directory, targets_url, gate, was_cancelled=_never_cancelled):
+        self.error: Optional[BaseException] = None
+        # One retry, which a held upload outlasts.
+        executor = _executor(max_retries=1, gate=gate)
+
+        def run():
+            try:
+                upload_outputs(staging_directory, targets_url, executor, was_cancelled)
+            except BaseException as e:
+                self.error = e
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+
+    def finish(self):
+        self._thread.join(5)
+        assert not self._thread.is_alive(), "the upload is still held"
+        if self.error:
+            raise self.error
+
+
+class _Outage:
+    """Fails the first requests a patched function makes, as if nothing answered them."""
+
+    def __init__(self, monkeypatch, name, failures):
+        self.attempts = 0
+        request = getattr(output_targets, name)
+
+        def fail_then_request(*args, **kwds):
+            self.attempts += 1
+            if self.attempts <= failures:
+                raise requests.ConnectionError("unreachable")
+            return request(*args, **kwds)
+
+        monkeypatch.setattr(output_targets, name, fail_then_request)
+
+
+@pytest.mark.parametrize("part_size,request_name", [
+    (None, "_request_targets"),
+    (None, "put_file"),
+    (4, "put_file"),
+    (4, "_complete"),
+], ids=["targets", "put", "part", "complete"])
+def test_each_request_waits_out_an_outage_of_its_host(staging_directory, monkeypatch, part_size, request_name):
+    _stage(staging_directory, {"a.dat": b"held"})
+    outage = _Outage(monkeypatch, request_name, failures=5)
+    gate = StagingGate(failure_threshold=2, probe_interval=.01, poll_interval=.001)
+    galaxy = FakeGalaxy(part_size=part_size)
+    with _serve(galaxy) as server:
+        _Upload(staging_directory, f"{server.application_url}/targets", gate).finish()
+    assert outage.attempts == 6
+    assert galaxy.objects == {"0": b"held"}
+
+
+def test_object_store_outage_does_not_hold_transfers_to_galaxy(staging_directory):
+    _stage(staging_directory, {"a.dat": b"x"})
+    store_url = _url_nothing_listens_on()
+    galaxy = FakeGalaxy()
+    galaxy.targets_override = [{"type": "put", "url": store_url}]
+    cancelled = threading.Event()
+    gate = StagingGate(failure_threshold=1, probe_interval=60, poll_interval=.001)
+    with _serve(galaxy) as server:
+        targets_url = f"{server.application_url}/targets"
+        store, galaxy_host = (staging_target(output_targets._Request(url)) for url in (store_url, targets_url))
+        upload = _Upload(staging_directory, targets_url, gate, cancelled.is_set)
+        wait_for(lambda: gate.circuit_open(store), "the object store's circuit to open")
+        assert not gate.circuit_open(galaxy_host)
+        cancelled.set()
+        upload.finish()
+
+
+@pytest.mark.parametrize("part_size,request_name", [
+    (None, "_request_targets"),
+    (None, "put_file"),
+    (4, "put_file"),
+    (4, "_complete"),
+], ids=["targets", "put", "part", "complete"])
+def test_job_cancelled_while_a_request_is_held_stops_without_an_error(
+    staging_directory, monkeypatch, part_size, request_name
+):
+    _stage(staging_directory, {"a.dat": b"held"})
+    outage = _Outage(monkeypatch, request_name, failures=1)
+    cancelled = threading.Event()
+    gate = StagingGate(failure_threshold=1, probe_interval=60, poll_interval=.001)
+    galaxy = FakeGalaxy(part_size=part_size)
+    with _serve(galaxy) as server:
+        targets_url = f"{server.application_url}/targets"
+        upload = _Upload(staging_directory, targets_url, gate, cancelled.is_set)
+        host = staging_target(output_targets._Request(targets_url))
+        wait_for(lambda: gate.circuit_open(host), "the circuit to open")
+        cancelled.set()
+        upload.finish()
+    assert outage.attempts == 1
+    assert galaxy.objects == {}
 
 
 def test_targets_that_do_not_match_the_files_are_refused(staging_directory):

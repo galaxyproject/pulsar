@@ -5,6 +5,7 @@ from galaxy.util import parse_xml_string
 from ..job import (
     BaseJobExec,
     job_states,
+    submit_command,
 )
 
 log = getLogger(__name__)
@@ -56,8 +57,8 @@ class Torque(BaseJobExec):
             template_pbsargs += f"#PBS {k} {v}\n"
         return {"headers": template_pbsargs}
 
-    def submit(self, script_file):
-        return f"qsub {script_file}"
+    def submit(self, script_file, native_specification=None):
+        return f"{submit_command('qsub', native_specification)} {script_file}"
 
     def delete(self, job_id):
         return f"qdel {job_id}"
