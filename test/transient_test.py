@@ -143,7 +143,11 @@ def test_connection_failures_show_the_host_is_unreachable():
         requests.Timeout(),
         URLError("refused"),
         PulsarClientTransportError(code=PulsarClientTransportError.CONNECTION_REFUSED),
-        PulsarClientTransportError(code=PulsarClientTransportError.UNKNOWN, transport_code=6),
+        PulsarClientTransportError(code=PulsarClientTransportError.TIMEOUT, transport_code=28),
+        PulsarClientTransportError(transport_code=6),
+        PulsarClientTransportError(transport_code=56),
+        # urllib's, which has no code.
+        PulsarClientTransportError(transport_message="Name or service not known"),
         subprocess.CalledProcessError(255, ["rsync"]),
     ):
         assert is_host_unreachable(exc), exc
@@ -166,6 +170,8 @@ def test_failures_of_a_reachable_host_or_of_the_job_do_not():
         PulsarClientTransportError(code=PulsarClientTransportError.NOT_200, transport_code=500),
         PermissionError("denied"),
         OSError(28, "No space left on device"),
+        # curl: a scheme that is not allowed, a full disk, an unreadable file, too many redirects.
+        *(PulsarClientTransportError(transport_code=code) for code in (1, 23, 26, 47)),
         subprocess.CalledProcessError(23, ["rsync"]),
     ):
         assert not is_host_unreachable(exc), exc

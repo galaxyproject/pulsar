@@ -106,6 +106,20 @@ def is_transient_http_error(exc):
 # Statuses a proxy or load balancer answers with when the server behind it is down.
 UNREACHABLE_HTTP_STATUS = frozenset({502, 503, 504})
 
+# The curl errors that mean the connection to the host failed. Every other one is about
+# the transfer itself, such as 23, a download that cannot be written to a full disk, or
+# 1, a URL scheme that is not allowed. Spelled as numbers, as pycurl is optional.
+UNREACHABLE_CURL_ERRORS = frozenset({
+    5,   # E_COULDNT_RESOLVE_PROXY
+    6,   # E_COULDNT_RESOLVE_HOST
+    7,   # E_COULDNT_CONNECT
+    28,  # E_OPERATION_TIMEDOUT
+    35,  # E_SSL_CONNECT_ERROR
+    52,  # E_GOT_NOTHING
+    55,  # E_SEND_ERROR
+    56,  # E_RECV_ERROR
+})
+
 
 def is_host_unreachable(exc):
     """Return True if ``exc`` shows the host a transfer talks to is down or unreachable.
@@ -121,7 +135,9 @@ def is_host_unreachable(exc):
     if status is not None:
         return status in UNREACHABLE_HTTP_STATUS
     if isinstance(exc, PulsarClientTransportError):
-        # Every code but NOT_200 is a connection-level failure of curl or urllib.
+        if exc.code == PulsarClientTransportError.UNKNOWN and exc.transport_code is not None:
+            return exc.transport_code in UNREACHABLE_CURL_ERRORS
+        # The other codes, and urllib's errors, which have no transport code, are connection-level.
         return exc.code != PulsarClientTransportError.NOT_200
     if isinstance(exc, subprocess.CalledProcessError):
         # ssh, and rsync and scp over it, exit with 255 when they cannot connect.
