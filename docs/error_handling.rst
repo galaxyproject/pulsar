@@ -374,7 +374,9 @@ automatically. After N failed transfers in a row to one host, Pulsar holds
 all transfers to that host. Only failures that show the host is down
 count, for example connection errors, timeouts and 502 to 504. Every
 ``staging_circuit_probe_interval`` seconds (default 60), Pulsar tries one
-transfer. When it succeeds, all held transfers continue.
+transfer. When it succeeds, all held transfers continue. Outputs that
+Pulsar uploads straight to an object store count for the object store's
+host, not for Galaxy.
 
 The first N failures still use retries. Set
 ``preprocess_action_max_retries`` and ``postprocess_action_max_retries`` to
