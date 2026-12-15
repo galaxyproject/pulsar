@@ -6,7 +6,7 @@ History
 .. to_doc
 
 ---------------------
-0.16.6.dev1
+0.16.6 (2026-12-15)
 ---------------------
 * Upload a job's outputs to targets Galaxy issues, such as presigned object
   store URLs, so that no object store credentials reach the job. Job configs
