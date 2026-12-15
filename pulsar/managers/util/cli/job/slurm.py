@@ -9,6 +9,7 @@ from typing import ClassVar
 from ..job import (
     BaseJobExec,
     job_states,
+    submit_command,
 )
 from ... import runner_states
 
@@ -73,9 +74,7 @@ class Slurm(BaseJobExec):
         return {"headers": template_scriptargs}
 
     def submit(self, script_file, native_specification=None):
-        if native_specification:
-            return f"sbatch {native_specification} {script_file}"
-        return f"sbatch {script_file}"
+        return f"{submit_command('sbatch', native_specification)} {script_file}"
 
     def delete(self, job_id):
         return f"scancel {job_id}"

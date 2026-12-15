@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 DEFAULT_JOB_NAME_TEMPLATE = "pulsar_$job_id"
 JOB_FILE_EXTERNAL_ID = "external_id"
 FAILED_TO_LOAD_EXTERNAL_ID = object()
+IGNORE_SUBMISSION_SPEC_MESSAGE = "Submission received native_specification but being overridden by manager specification."
 
 log = logging.getLogger(__name__)
 

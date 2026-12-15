@@ -6,6 +6,7 @@ from os import path
 from ..job import (
     BaseJobExec,
     job_states,
+    submit_command,
 )
 from ... import runner_states
 
@@ -52,7 +53,7 @@ class LSF(BaseJobExec):
         # This should be really handled outside with something like
         # parse_external. Currently CLI runner expect this to just send it in the last position
         # of the string.
-        bsub = f"bsub {native_specification}" if native_specification else "bsub"
+        bsub = submit_command("bsub", native_specification)
         return "%s <%s | awk '{ print $2}' | sed 's/[<>]//g'" % (bsub, script_file)
 
     def delete(self, job_id):

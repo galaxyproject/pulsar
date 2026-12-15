@@ -57,7 +57,6 @@ def test_slurm_cli():
     command = job.submit("/tmp/path/test.sh")
     assert command == "sbatch /tmp/path/test.sh"
 
-    # native specification from Galaxy is passed to sbatch as is
     command = job.submit("/tmp/path/test.sh", native_specification="--partition=milan --mem=20G -t 4-0")
     assert command == "sbatch --partition=milan --mem=20G -t 4-0 /tmp/path/test.sh"
 
@@ -86,6 +85,17 @@ def test_slurm_cli():
 
     status = job.parse_single_status("JOBID ST\n26 F\n", "26", _NoAccountingShell())
     assert status == "failed"
+
+
+def test_lsf_cli_submit():
+    job = __build_job_interface({"plugin": "LSF"})
+    parse_job_id = "| awk '{ print $2}' | sed 's/[<>]//g'"
+
+    command = job.submit("/tmp/path/test.sh")
+    assert command == f"bsub </tmp/path/test.sh {parse_job_id}"
+
+    command = job.submit("/tmp/path/test.sh", native_specification='-q long -R "rusage[mem=4096]"')
+    assert command == f"bsub -q long -R 'rusage[mem=4096]' </tmp/path/test.sh {parse_job_id}"
 
 
 def test_slurm_torque():
