@@ -6,6 +6,12 @@ History
 .. to_doc
 
 ---------------------
+0.16.7.dev0
+---------------------
+
+
+
+---------------------
 0.16.6 (2026-12-15)
 ---------------------
 * Upload a job's outputs to targets Galaxy issues, such as presigned object
