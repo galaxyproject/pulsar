@@ -14,7 +14,10 @@ from typing import (
 
 from pulsar.managers import status
 from pulsar.managers.util.env import EnvVar
-from .base.external import ExternalBaseManager
+from .base.external import (
+    ExternalBaseManager,
+    IGNORE_SUBMISSION_SPEC_MESSAGE,
+)
 from .util.cli import (
     CliInterface,
     split_params,
@@ -53,6 +56,7 @@ class CliQueueManager(ExternalBaseManager):
         super().__init__(name, app, **kwds)
         self.cli_interface = CliInterface()
         self.shell_params, self.job_params = split_params(kwds)
+        self.native_specification = kwds.get("native_specification")
 
     def launch(
         self,
@@ -83,7 +87,9 @@ class CliQueueManager(ExternalBaseManager):
         job_script_kwargs.update(extra_kwargs)
         script = job_script(**job_script_kwargs)
         script_path = self._write_job_script(job_id, script)
-        submission_command = job_interface.submit(script_path)
+        submission_command = job_interface.submit(
+            script_path, native_specification=self.__native_specification(submit_params)
+        )
         cmd_out = shell.execute(submission_command)
         if cmd_out.returncode != 0:
             log.warning("Failed to submit job - command was:\n%s" % submission_command)
@@ -97,6 +103,15 @@ class CliQueueManager(ExternalBaseManager):
             log.warning(message)
             raise Exception("Failed to obtain external id")
         self._register_external_id(job_id, external_id)
+
+    def __native_specification(self, submit_params: Dict[str, str]) -> Optional[str]:
+        submit_native_specification = submit_params.get("native_specification")
+        # An empty manager specification is a choice too: ignore what the client sends.
+        if self.native_specification is None:
+            return submit_native_specification
+        if submit_native_specification:
+            log.warning(IGNORE_SUBMISSION_SPEC_MESSAGE)
+        return self.native_specification
 
     def __get_cli_plugins(self):
         return self.cli_interface.get_plugins(self.shell_params, self.job_params)

@@ -1,14 +1,24 @@
+import os
 from types import SimpleNamespace
+from unittest import mock
 
 from pulsar.managers import status
 from pulsar.managers.queued_cli import CliQueueManager
 from pulsar.managers.util import runner_states
 from pulsar.managers.util.cli.job.lsf import LSF
 from pulsar.managers.util.cli.job.slurm import Slurm
-from .test_utils import BaseManagerTestCase
+from .test_utils import (
+    BaseManagerTestCase,
+    temp_directory,
+)
 
 EXTERNAL_ID = "4321"
 BJOBS_EXIT = "EXIT\n"
+# Stands in for Slurm's sbatch, records the arguments it receives one per line.
+SBATCH = """#!/bin/sh
+printf '%s\\n' "$@" > "$(dirname "$0")/arguments"
+echo "Submitted batch job 4321"
+"""
 BJOBS_MEMLIMIT = "Job <4321>\n TERM_MEMLIMIT: job killed after reaching LSF memory usage limit.\n"
 
 
@@ -148,3 +158,45 @@ class CliManagerTest(BaseManagerTestCase):
         self._use_plugins(shell, job_interface)
         assert self.manager.get_status(self.job_id) == status.COMPLETE
         assert job_interface.sacct_available is False
+
+
+class CliManagerSubmitTest(BaseManagerTestCase):
+
+    def _sbatch_arguments(self, submit_params, **manager_options):
+        """Launch a job and return the arguments sbatch got before the job script."""
+        manager = CliQueueManager("_default_", self.app, job_plugin="Slurm", **manager_options)
+        self.addCleanup(manager.shutdown)
+        job_id = manager.setup_job("123", "tool1", "1.0.0")
+        with temp_directory() as bin_directory:
+            sbatch = os.path.join(bin_directory, "sbatch")
+            with open(sbatch, "w") as f:
+                f.write(SBATCH)
+            os.chmod(sbatch, 0o755)
+            path = os.pathsep.join([bin_directory, os.environ["PATH"]])
+            with mock.patch.dict(os.environ, {"PATH": path}):
+                manager.launch(job_id, "echo hi", submit_params=submit_params)
+            with open(os.path.join(bin_directory, "arguments")) as f:
+                *arguments, script = f.read().splitlines()
+        assert manager._external_id(job_id) == EXTERNAL_ID
+        assert os.path.dirname(script) == manager.job_directory(job_id).job_directory
+        return arguments
+
+    def test_submits_without_native_specification(self):
+        assert self._sbatch_arguments({}) == []
+
+    def test_client_native_specification_reaches_sbatch(self):
+        arguments = self._sbatch_arguments({"native_specification": "--partition=milan --mem=20G -t 4-0"})
+        assert arguments == ["--partition=milan", "--mem=20G", "-t", "4-0"]
+
+    def test_native_specification_is_not_interpreted_by_shell(self):
+        arguments = self._sbatch_arguments({"native_specification": "--comment='two words' --chdir=$HOME; exit 1 #"})
+        assert arguments == ["--comment=two words", "--chdir=$HOME;", "exit", "1", "#"]
+
+    def test_manager_native_specification_overrides_client(self):
+        arguments = self._sbatch_arguments(
+            {"native_specification": "--partition=milan"}, native_specification="--partition=galaxy"
+        )
+        assert arguments == ["--partition=galaxy"]
+
+    def test_empty_manager_native_specification_ignores_client(self):
+        assert self._sbatch_arguments({"native_specification": "--partition=milan"}, native_specification="") == []

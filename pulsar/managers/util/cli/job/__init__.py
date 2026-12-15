@@ -2,6 +2,7 @@
 Abstract base class for cli job plugins.
 """
 
+import shlex
 from abc import (
     ABCMeta,
     abstractmethod,
@@ -22,6 +23,21 @@ except ImportError:
         ERROR = "failed"
 
 
+def submit_command(executable, native_specification=None):
+    """
+    Return the start of a submit command line: the executable followed by the
+    arguments in native_specification. The arguments are quoted, so that the
+    shell running the command passes them on instead of interpreting them.
+
+    >>> submit_command("sbatch")
+    'sbatch'
+    >>> submit_command("sbatch", "--mem=20G --comment='two words' --chdir=$HOME;ls")
+    "sbatch --mem=20G '--comment=two words' '--chdir=$HOME;ls'"
+    """
+    arguments = shlex.split(native_specification or "")
+    return " ".join([executable, *(shlex.quote(argument) for argument in arguments)])
+
+
 class BaseJobExec(metaclass=ABCMeta):
     def __init__(self, **params):
         """
@@ -36,10 +52,11 @@ class BaseJobExec(metaclass=ABCMeta):
         return {}
 
     @abstractmethod
-    def submit(self, script_file):
+    def submit(self, script_file, native_specification=None):
         """
         Given specified script_file path, yield command to submit it
-        to external job manager.
+        to external job manager. native_specification holds additional
+        arguments for that command, see submit_command.
         """
 
     @abstractmethod
@@ -95,4 +112,5 @@ class BaseJobExec(metaclass=ABCMeta):
 __all__ = (
     "BaseJobExec",
     "job_states",
+    "submit_command",
 )
