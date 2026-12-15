@@ -6,8 +6,165 @@ History
 .. to_doc
 
 ---------------------
-0.16.1.dev0
+0.16.6.dev0
 ---------------------
+* Upload a job's outputs to targets Galaxy issues, such as presigned object
+  store URLs, so that no object store credentials reach the job. Job configs
+  report an ``object_store_staging_directory`` for the metadata step to write
+  the outputs to, and a launch's ``output_targets_url`` tells postprocessing
+  where to ask for the targets. Uploads are single PUTs or multipart, through a
+  new ``put_file`` transport; a multipart target's parts upload up to its
+  ``max_concurrency`` at once. `Pull Request 572`_
+
+
+
+---------------------
+0.16.5 (2026-12-12)
+---------------------
+* Acknowledge an AMQP status update only after Galaxy has handled it. If
+  Galaxy's callback raised, for instance on a dead database connection, the
+  update was already acknowledged and recorded as handled, so Pulsar stopped
+  republishing it and the job stayed ``queued`` or ``running`` in Galaxy. A
+  failed update is now republished every ``amqp_ack_republish_time`` until
+  Galaxy handles it. **Note:** an update that fails every time, such as one for
+  a job deleted from Galaxy's database, is now republished and logged each
+  time instead of being dropped once. `Pull Request 601`_
+* Keep HTTP error bodies out of files downloaded with the curl transport.
+  After a transient 5xx, the retry resumed from the size of the error page, so
+  a server that honours ``Range`` (for example an object store behind Galaxy's
+  ``object_store_staging: redirect``) produced a file of the right size that
+  started with the error page. `Pull Request 599`_
+* Leave URL queries, which carry Galaxy's job key or a URL's signature, out of
+  Pulsar's logs and job error messages: errors and log lines of the curl and
+  requests transports, tus upload errors, the staging action descriptions
+  logged on retries, and the warning for a refused output upload (thanks to
+  `@nuwang`_). `Pull Request 600`_
+* Add ``launcher_dir`` to cvmfsexec ``namespace`` mode, so each job's launcher
+  copy, mount root, sockets and default cache can live on node-local disk
+  instead of a shared job directory (thanks to `@dSizovs`_).
+  `Pull Request 598`_
+* Write ``staging_directory`` and ``persistence_directory`` beside the
+  credentials file into the ``app.yml`` that ``pulsar-config`` writes with
+  ``--register-with-galaxy``, ``--login`` or ``--mq --relay-url``. Before, Pulsar
+  fell back to directories relative to where it was started
+  (thanks to `@dSizovs`_). `Pull Request 564`_
+
+
+
+---------------------
+0.16.4 (2026-12-03)
+---------------------
+* Report why a job failed while staging its files. Pulsar now sets the runner
+  state ``input_staging_failed`` (the job never ran) or
+  ``output_staging_failed`` (the job ran, but its outputs could not be staged
+  out), with a message naming the file and the HTTP status or error kind, so
+  Galaxy can show the reason and resubmit rules can match on it. The message
+  never includes the staging URL, which carries the job key. A job whose input
+  staging failed can now be resubmitted to the same Pulsar instead of being
+  reported as ``preprocessing`` until Galaxy gives up, and launch failures are
+  written to the job's stderr. `Pull Request 593`_
+* Don't run a missing output through the ``postprocess_action_*`` backoff
+  retries when Pulsar stages outputs out itself. A failed job with missing
+  ``from_work_dir`` outputs no longer spends minutes retrying while holding a
+  ``postprocess_max_concurrent`` slot. A missing output gets a bounded NFS
+  re-check instead (none when the tool exited non-zero), set with the new
+  ``output_collection_retries`` manager option (default ``3``, ``0`` disables
+  it). A negative ``output_collection_retries`` destination parameter no
+  longer skips Galaxy-side copy and hardlink output collection.
+  `Pull Request 592`_
+* Run a per-job copy of the cvmfsexec launcher in ``namespace`` mode, as
+  ``mountrepo`` mode already does, so concurrent jobs no longer remove each
+  other's mount root ("Stale file handle" errors, and jobs reported ok without
+  an exit code). A failed cvmfsexec preamble now records return code ``1``.
+  **Note:** each namespace-mode job now copies and extracts the launcher, and
+  starts with an empty cvmfs cache unless an alien cache or
+  ``CVMFS_CACHE_BASE`` is configured. `Pull Request 595`_
+* Keep the AMQP acknowledgement manager thread alive when another job handler
+  sharing the ``persistence_directory`` acknowledges a message during its scan.
+  A ``KeyError`` used to end the thread, so that handler stopped republishing
+  unacknowledged messages until restarted. `Pull Request 596`_
+* Treat a Slurm job that aged out of ``scontrol`` as finished when ``sacct``
+  reports "Slurm accounting storage is disabled" in lower case, instead of
+  logging a traceback on every poll and reporting the job as failed.
+  `Pull Request 591`_
+* Collect a ``from_work_dir`` glob output only when it matches exactly one
+  file, as Galaxy's job script does, instead of returning an empty dataset
+  when nothing matches or taking the first of several matches.
+  `Pull Request 594`_
+
+
+
+---------------------
+0.16.3 (2026-11-22)
+---------------------
+* Stage inputs from URLs issued by Galaxy. An input can carry a ``url``, and
+  an extra files directory a manifest mapping each file to its URL; the
+  ``remote_transfer`` and ``remote_transfer_tus`` actions fetch from these
+  instead of building a URL from ``files_endpoint``, so inputs no longer need
+  to be on Galaxy's disk (thanks to `@nuwang`_). `Pull Request 553`_
+* Keep the execute bits of staged tool files with the ``copy``, ``transfer``
+  and remote staging actions, so tools that run a helper script from
+  ``$__tool_directory__`` under ``rewrite_parameters`` no longer fail with
+  "Permission denied". `Pull Request 588`_
+* Retry collecting a ``copy`` or ``hardlink`` output whose source is missing,
+  refreshing its directory before each retry, so outputs that another NFS
+  client just wrote are no longer collected as empty datasets. The new
+  ``output_collection_retries`` destination parameter sets the number of
+  retries (default ``3``, ``0`` disables them). `Pull Request 589`_
+* Document which path types to hardlink: only inputs, never ``metadata``,
+  ``workdir``, ``jobdir`` or outputs, and not as ``default_file_action``.
+  `Pull Request 587`_
+
+
+---------------------
+0.16.2 (2026-11-20)
+---------------------
+* Add ``hardlink`` and ``remote_hardlink`` file actions to stage inputs and
+  outputs through hardlinks on the Galaxy or Pulsar side (also in 0.15.17).
+  Source and destination must be on the same filesystem; link errors are
+  reported without falling back to copying, and changes to either path affect
+  the shared file. `Pull Request 584`_, `Pull Request 586`_
+
+
+---------------------
+0.15.17 (2026-11-20)
+---------------------
+* Add ``hardlink`` and ``remote_hardlink`` file actions to stage inputs and
+  outputs through hardlinks on the Galaxy or Pulsar side. Source and
+  destination must be on the same filesystem; link errors are reported without
+  falling back to copying, and changes to either path affect the shared file.
+  `Pull Request 584`_
+* Fix the AMQP ack manager thread crashing on its first wake-up since 0.15.16,
+  which stopped unacknowledged messages from being republished (thanks to
+  `@natefoo`_). `Pull Request 556`_
+* Retry connection-level curl failures during staging again (e.g. a download
+  truncated by a proxy, transport code 92) instead of failing the job on the
+  first attempt, a regression in 0.15.16 (thanks to `@natefoo`_).
+  `Pull Request 565`_
+* CI: run the Galaxy framework tests on Python 3.11 and install slurm-drmaa
+  from pinned Launchpad debs. `Pull Request 585`_
+
+
+---------------------
+0.16.1 (2026-11-20)
+---------------------
+* Add ``preprocess_max_concurrent`` and ``postprocess_max_concurrent`` manager
+  options to cap how many jobs transfer inputs or outputs at once.
+  `Pull Request 569`_
+* Stop staging and launching jobs killed before launch, whichever manager runs
+  them, and report them as cancelled. `Pull Request 569`_
+* Report why a job failed to Galaxy with a ``runner_state`` in the final status
+  so job resubmission conditions such as ``memory_limit_reached`` work for
+  Pulsar destinations. Add a ``queued_slurm`` manager that determines this for
+  Slurm jobs; ``queued_cli`` reports it for LSF and Slurm, and the polling Kubernetes
+  client for out of memory and deadline failures. `Issue 492`_,
+  `Pull Request 570`_
+* Report node failures, preemption and jobs cancelled outside of Galaxy as their
+  own ``runner_state`` values, and add a ``runner_state_message`` with details for
+  the user. `Issue 492`_, `Pull Request 570`_
+* Start a job resubmitted by Galaxy over a message queue from a clean job
+  directory instead of ignoring it as a redelivered setup message. `Issue 492`_,
+  `Pull Request 570`_
 * Record preprocess and postprocess file transfer time, count, and bytes for
   Galaxy's ``pulsar`` job metrics plugin. `Pull Request 518`_
 * Skip unavailable job metrics plugins in Pulsar's shared configuration. `Pull Request 518`_
@@ -18,13 +175,38 @@ History
   server's offset (``PULSAR_TUS_RETRIES``, ``PULSAR_TUS_RETRY_DELAY``) and time
   out stalled requests (``PULSAR_TUS_TIMEOUT``). A failed TUS upload of a
   working-directory output now fails the job instead of only logging a
-  warning. `Pull Request 549`_
+  warning. Builds on retries added to the ``tuspy`` uploader (thanks to
+  `@natefoo`_). `Pull Request 548`_, `Pull Request 549`_
 * Add a ``remote_pulsar_version`` destination parameter to declare the remote
   Pulsar's version for ``jobs_directory`` destinations, which never contact
   Pulsar to learn it. The version of published ``galaxy/pulsar-pod-staging``
   images is known without it. Job configs now record where ``pulsar_version``
   came from, so Galaxy no longer mistakes the client library's version for the
-  remote's. `Issue 135`_
+  remote's. `Issue 135`_, `Pull Request 523`_
+* Keep Google Cloud Batch job names stable across Pulsar clients and record the
+  launched name as the job's external id, so Galaxy polls and stops the right
+  job after a resubmission. Add ``job_id_prefix`` (validated against GCP's job
+  name rules) and ``gcp_kill_action: delete|cancel`` destination parameters.
+  `Pull Request 473`_
+* Make the job script's backup of ``working/``, ``outputs/`` and ``configs/``
+  atomic, so a job killed mid-copy no longer leaves a truncated ``<dir>.orig``
+  that a rerun (resubmission or Slurm requeue) would restore over the intact
+  directory. `Pull Request 567`_
+* Report ``failed`` to clients polling for status (REST and embedded runners)
+  when postprocessing could not stage a job's outputs, instead of
+  ``complete`` (thanks to `@nuwang`_). `Pull Request 552`_
+* Fix the AMQP ack manager thread crashing on its first wake-up since 0.15.16,
+  which stopped unacknowledged messages from being republished (thanks to
+  `@natefoo`_). `Pull Request 556`_
+* Retry connection-level curl failures during staging again (e.g. a download
+  truncated by a proxy, transport code 92) instead of failing the job on the
+  first attempt, a regression in 0.15.16 (thanks to `@natefoo`_).
+  `Pull Request 565`_
+* Import kombu and amqp names from their defining modules, fixing type checking
+  against kombu 5.7. `Pull Request 568`_
+* CI: create tox's staging path before the test umask applies, run the Galaxy
+  framework tests on Python 3.11, and install slurm-drmaa from pinned
+  Launchpad debs. `Pull Request 557`_, `Pull Request 585`_
 
 
 
@@ -787,9 +969,39 @@ History
 
 
 .. github_links
+.. _Pull Request 572: https://github.com/galaxyproject/pulsar/pull/572
+.. _Pull Request 601: https://github.com/galaxyproject/pulsar/pull/601
+.. _Pull Request 600: https://github.com/galaxyproject/pulsar/pull/600
+.. _Pull Request 599: https://github.com/galaxyproject/pulsar/pull/599
+.. _Pull Request 598: https://github.com/galaxyproject/pulsar/pull/598
+.. _Pull Request 564: https://github.com/galaxyproject/pulsar/pull/564
+.. _Pull Request 596: https://github.com/galaxyproject/pulsar/pull/596
+.. _Pull Request 595: https://github.com/galaxyproject/pulsar/pull/595
+.. _Pull Request 594: https://github.com/galaxyproject/pulsar/pull/594
+.. _Pull Request 593: https://github.com/galaxyproject/pulsar/pull/593
+.. _Pull Request 592: https://github.com/galaxyproject/pulsar/pull/592
+.. _Pull Request 591: https://github.com/galaxyproject/pulsar/pull/591
+.. _Pull Request 589: https://github.com/galaxyproject/pulsar/pull/589
+.. _Pull Request 588: https://github.com/galaxyproject/pulsar/pull/588
+.. _Pull Request 587: https://github.com/galaxyproject/pulsar/pull/587
+.. _Pull Request 553: https://github.com/galaxyproject/pulsar/pull/553
+.. _Pull Request 586: https://github.com/galaxyproject/pulsar/pull/586
+.. _Pull Request 584: https://github.com/galaxyproject/pulsar/pull/584
+.. _Pull Request 585: https://github.com/galaxyproject/pulsar/pull/585
+.. _Pull Request 570: https://github.com/galaxyproject/pulsar/pull/570
+.. _Pull Request 568: https://github.com/galaxyproject/pulsar/pull/568
+.. _Pull Request 567: https://github.com/galaxyproject/pulsar/pull/567
+.. _Pull Request 565: https://github.com/galaxyproject/pulsar/pull/565
+.. _Pull Request 557: https://github.com/galaxyproject/pulsar/pull/557
+.. _Pull Request 556: https://github.com/galaxyproject/pulsar/pull/556
+.. _Pull Request 552: https://github.com/galaxyproject/pulsar/pull/552
+.. _Pull Request 548: https://github.com/galaxyproject/pulsar/pull/548
+.. _Pull Request 523: https://github.com/galaxyproject/pulsar/pull/523
+.. _Pull Request 569: https://github.com/galaxyproject/pulsar/pull/569
 .. _Pull Request 549: https://github.com/galaxyproject/pulsar/pull/549
 .. _Pull Request 546: https://github.com/galaxyproject/pulsar/pull/546
 .. _Pull Request 518: https://github.com/galaxyproject/pulsar/pull/518
+.. _Pull Request 473: https://github.com/galaxyproject/pulsar/pull/473
 .. _Pull Request 537: https://github.com/galaxyproject/pulsar/pull/537
 .. _Pull Request 543: https://github.com/galaxyproject/pulsar/pull/543
 .. _Pull Request 540: https://github.com/galaxyproject/pulsar/pull/540
@@ -836,6 +1048,7 @@ History
 .. _Pull Request 427: https://github.com/galaxyproject/pulsar/pull/427
 .. _Pull Request 424: https://github.com/galaxyproject/pulsar/pull/424
 .. _Pull Request 379: https://github.com/galaxyproject/pulsar/pull/379
+.. _Issue 492: https://github.com/galaxyproject/pulsar/issues/492
 .. _Issue 393: https://github.com/galaxyproject/pulsar/issues/393
 .. _Issue 354: https://github.com/galaxyproject/pulsar/issues/354
 .. _Issue 158: https://github.com/galaxyproject/pulsar/issues/158

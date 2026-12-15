@@ -184,6 +184,10 @@ class BaseRemoteConfiguredJobClientManager(ClientManagerInterface):
         return None
 
 
+class InactiveClientManager(Exception):
+    """A shut down client manager received a status update message and requeued it."""
+
+
 class MessageQueueClientManager(BaseRemoteConfiguredJobClientManager):
     status_cache: Dict[str, Any]
     ack_consumer_threads: Dict[str, threading.Thread]
@@ -211,7 +215,9 @@ class MessageQueueClientManager(BaseRemoteConfiguredJobClientManager):
                 log.debug("Requeue succeeded, will likely be handled next time consumer is enabled.")
             except Exception:
                 log.debug("Requeue failed, message may be lost?")
-            return
+            # Tells the exchange not to acknowledge the message to Pulsar, which
+            # would otherwise skip the requeued copy as already handled.
+            raise InactiveClientManager("Status update message not handled, client manager is shut down")
 
         try:
             if "job_id" in body:
@@ -221,6 +227,8 @@ class MessageQueueClientManager(BaseRemoteConfiguredJobClientManager):
             callback(body)
         except Exception:
             log.exception("Failure processing job status update message.")
+            # Unacknowledged, Pulsar publishes the message again.
+            raise
         except BaseException as e:
             log.exception("Failure processing job status update message - BaseException type %s" % type(e))
         finally:

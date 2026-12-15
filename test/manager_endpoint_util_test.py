@@ -5,11 +5,13 @@ The submit-message idempotency guard: when an AMQP setup message is redelivered
 submit_job must NOT re-run the job. Once ``launch_config`` metadata is present
 on disk, the redelivered message is a no-op.
 """
+import os
 from unittest.mock import Mock
 
 import pytest
 
 from pulsar import manager_endpoint_util
+from pulsar.managers.base import JobDirectory
 
 
 class _FakeJobDirectory:
@@ -23,6 +25,15 @@ class _FakeJobDirectory:
 
     def has_metadata(self, name):
         return name in self._metadata
+
+    def load_metadata(self, name, default=None):
+        return self._metadata.get(name, default)
+
+    def store_metadata(self, name, value):
+        self._metadata[name] = value
+
+    def delete(self):
+        self._metadata.clear()
 
     def _sub(self, name):
         return "%s/%s" % (self.path, name)
@@ -47,6 +58,9 @@ class _FakeJobDirectory:
 
     def unstructured_files_directory(self):
         return self._sub("unstructured")
+
+    def object_store_staging_directory(self):
+        return self._sub("object_store_staging")
 
 
 class _FakeActiveJobs:
@@ -116,6 +130,7 @@ def _completed_manager(stdout=b"tool stdout", stderr=b"tool stderr", live_stdout
     manager.job_directory.return_value = job_directory
     manager.system_properties.return_value = {"separator": "/"}
     manager.is_live_stdout_update.return_value = live_stdout_update
+    manager.runner_state.return_value = None
     return manager
 
 
@@ -131,6 +146,16 @@ def test_completed_status_preserves_short_tool_streams_and_metadata():
     assert result["metadata_directory_contents"] == ["metadata.txt"]
     assert result["outputs_directory_contents"] == ["output.txt"]
     assert result["job_directory_contents"] == ["working", "metadata", "outputs"]
+
+
+def test_failed_status_carries_runner_state():
+    manager = _completed_manager()
+    manager.runner_state.return_value = "memory_limit_reached"
+    assert manager_endpoint_util.full_status(manager, "failed", "j1")["runner_state"] == "memory_limit_reached"
+
+
+def test_status_omits_runner_state_when_unknown():
+    assert "runner_state" not in manager_endpoint_util.full_status(_completed_manager(), "failed", "j1")
 
 
 def test_completed_status_caps_tool_streams_at_64_kib_keeping_the_end():
@@ -231,6 +256,45 @@ def test_missing_job_id_does_not_short_circuit():
     assert mgr.preprocess_and_launch_calls + mgr.handle_failure_calls >= 1
 
 
+def _resubmission_config(resubmission_count):
+    return _job_config(setup_params={"job_id": "j1"}, resubmission_count=resubmission_count)
+
+
+def test_resubmission_replaces_finished_attempt():
+    jd = _FakeJobDirectory(exists=True, metadata={"final_status": "failed"})
+    mgr = _FakeManager(jd)
+    manager_endpoint_util.submit_job(mgr, _resubmission_config(1))
+    assert mgr.preprocess_and_launch_calls == 1
+    assert not jd.has_metadata("final_status")
+    assert jd.load_metadata("resubmission_count") == 1
+
+
+def test_failure_to_discard_previous_attempt_fails_the_job():
+    jd = _FakeJobDirectory(exists=True, metadata={"final_status": "failed"})
+    jd.delete = Mock(side_effect=OSError("device or resource busy"))
+    mgr = _FakeManager(jd)
+    with pytest.raises(OSError):
+        manager_endpoint_util.submit_job(mgr, _resubmission_config(1))
+    assert mgr.handle_failure_calls == 1
+    assert mgr.preprocess_and_launch_calls == 0
+
+
+def test_redelivered_resubmission_is_still_ignored():
+    jd = _FakeJobDirectory(exists=True, metadata={"final_status": "failed", "resubmission_count": 1})
+    mgr = _FakeManager(jd)
+    manager_endpoint_util.submit_job(mgr, _resubmission_config(1))
+    assert mgr.preprocess_and_launch_calls == 0
+    assert jd.has_metadata("final_status")
+
+
+def test_second_resubmission_replaces_first():
+    jd = _FakeJobDirectory(exists=True, metadata={"final_status": "failed", "resubmission_count": 1})
+    mgr = _FakeManager(jd)
+    manager_endpoint_util.submit_job(mgr, _resubmission_config(2))
+    assert mgr.preprocess_and_launch_calls == 1
+    assert jd.load_metadata("resubmission_count") == 2
+
+
 def _submit_with_setup(command_line, job_directory="/staging/j1"):
     """Drive submit_job down the branch that used to run token substitution.
 
@@ -260,3 +324,13 @@ def test_removed_jobs_directory_token_is_rejected():
     message = str(exc_info.value)
     assert "__PULSAR_JOBS_DIRECTORY__" in message
     assert "jobs_directory" in message
+
+
+def test_setup_reports_where_the_job_stages_outputs_for_the_object_store(tmp_path):
+    # Galaxy points the job's metadata step at this directory to stage outputs for upload.
+    manager = Mock()
+    manager.setup_job.return_value = "j1"
+    manager.job_directory.return_value = JobDirectory(str(tmp_path), "j1")
+    manager.system_properties.return_value = {}
+    job_config = manager_endpoint_util.setup_job(manager, "j1", "tool", "1.0")
+    assert job_config["object_store_staging_directory"] == os.path.join(str(tmp_path), "j1", "object_store_staging")

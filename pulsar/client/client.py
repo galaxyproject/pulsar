@@ -25,11 +25,15 @@ from .exceptions import OutputNotFoundException as OutputNotFoundException
 from .job_directory import RemoteJobDirectory
 from .setup_handler import build as build_setup_handler
 from .util import (
+    add_executable_bits,
     copy,
+    DEFAULT_OUTPUT_COLLECTION_RETRIES,
     ensure_directory,
+    hardlink,
     json_dumps,
     json_loads,
     MonitorStyle,
+    retry_missing_source,
     to_base64_json,
 )
 
@@ -62,6 +66,10 @@ class BaseJobClient:
         self.files_endpoint = destination_params.get("files_endpoint", None)
         self.token_endpoint = destination_params.get("token_endpoint", None)
         self.external_id = destination_params.get("external_id", None)
+        self.resubmission_count = destination_params.get("resubmission_count", 0)
+        self.output_collection_retries = int(
+            destination_params.get("output_collection_retries", DEFAULT_OUTPUT_COLLECTION_RETRIES)
+        )
 
         default_file_action = self.destination_params.get("default_file_action", "transfer")
         if default_file_action not in actions:
@@ -208,7 +216,7 @@ class JobClient(BaseJobClient):
         """
         return self._raw_execute("setup", setup_args)
 
-    def put_file(self, path, input_type, name=None, contents=None, action_type='transfer'):
+    def put_file(self, path, input_type, name=None, contents=None, action_type='transfer', executable=False):
         if not name:
             name = os.path.basename(path)
         args = {"job_id": self.job_id, "name": name, "type": input_type}
@@ -222,11 +230,19 @@ class JobClient(BaseJobClient):
                 contents = contents.encode("utf-8")
             message = "Uploading path [%s] (action_type: [%s])"
             log.debug(message, path, action_type)
+            if executable:
+                # Older servers ignore this argument.
+                args["executable"] = True
             return self._upload_file(args, contents, input_path)
-        elif action_type == 'copy':
+        elif action_type in ('copy', 'hardlink'):
             path_response = self._raw_execute('path', args)
             pulsar_path = json_loads(path_response)['path']
-            _copy(path, pulsar_path)
+            if action_type == 'hardlink':
+                hardlink(path, pulsar_path)
+            else:
+                _copy(path, pulsar_path)
+                if executable:
+                    add_executable_bits(pulsar_path)
             return {'path': pulsar_path}
 
     def fetch_output(self, path, name, working_directory, action_type, output_type):
@@ -271,9 +287,12 @@ class JobClient(BaseJobClient):
         ensure_directory(output_path)
         if action_type == 'transfer':
             self.__raw_download_output(name, self.job_id, path_type, output_path)
-        elif action_type == 'copy':
+        elif action_type in ('copy', 'hardlink'):
             pulsar_path = self._output_path(name, self.job_id, path_type)['path']
-            _copy(pulsar_path, output_path)
+            stage_out = hardlink if action_type == 'hardlink' else _copy
+            retry_missing_source(
+                lambda: stage_out(pulsar_path, output_path), pulsar_path, self.output_collection_retries
+            )
 
     @parseJson()
     def _upload_file(self, args, contents, input_path):
@@ -332,6 +351,8 @@ class BaseRemoteConfiguredJobClient(BaseJobClient):
             launch_params['remote_staging']['ssh_key'] = self.ssh_key
         launch_params['dynamic_file_sources'] = dynamic_file_sources
         launch_params['token_endpoint'] = token_endpoint
+        if self.resubmission_count:
+            launch_params['resubmission_count'] = self.resubmission_count
         if self.cvmfsexec is not None:
             launch_params['cvmfsexec'] = self.cvmfsexec
 

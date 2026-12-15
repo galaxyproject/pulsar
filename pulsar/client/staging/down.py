@@ -1,5 +1,6 @@
 """Code run on the client side for unstaging complete Pulsar jobs."""
 import fnmatch
+import glob
 from contextlib import contextmanager
 from json import loads
 from logging import getLogger
@@ -10,12 +11,17 @@ from os.path import (
 
 from ..action_mapper import FileActionMapper
 from ..staging import COMMAND_VERSION_FILENAME
+from ..transport.redact import without_query
 from ..transport.transient import (
     http_status_code,
     is_transport_error,
 )
 
 log = getLogger(__name__)
+
+
+def _is_glob(name):
+    return glob.escape(name) != name
 
 
 def finish_job(client, cleanup_job, job_completed_normally, client_outputs, pulsar_outputs):
@@ -63,6 +69,8 @@ class ResultsCollector:
         self.client_outputs = client_outputs
         self.pulsar_outputs = pulsar_outputs
         self.downloaded_working_directory_files = []
+        # Pulsar names of outputs whose collection found no source file.
+        self.missing_sources = set()
         self.exception_tracker = DownloadExceptionTracker()
         self.output_files = client_outputs.output_files
         self.working_directory_contents = pulsar_outputs.working_directory_contents or []
@@ -98,15 +106,27 @@ class ResultsCollector:
                     if self._attempt_collect_output('output_workdir', path=local_output_path, name=pulsar):
                         self.downloaded_working_directory_files.append((pulsar, local_output_path))
             else:
-                if name not in self.working_directory_contents:
-                    # Could be a glob
+                if (
+                    self.pulsar_outputs.working_directory_contents is not None
+                    and name not in self.working_directory_contents
+                    and _is_glob(name)
+                ):
+                    # Like Galaxy's job script, collect a glob only if it matches
+                    # exactly one file. Otherwise leave the output in output_files,
+                    # so the file the tool wrote to its regular path is collected
+                    # instead. An exact name missing from the listing is still
+                    # attempted: NFS may not have shown it yet, and collection
+                    # re-checks a missing source before giving up.
                     matching = fnmatch.filter(self.working_directory_contents, name)
-                    if matching:
-                        name = matching[0]
-                        source_file = join(working_directory, name)
+                    if len(matching) != 1:
+                        continue
+                    name = matching[0]
                 pulsar = self.pulsar_outputs.path_helper.remote_name(name)
                 if self._attempt_collect_output('output_workdir', path=output_file, name=pulsar):
                     self.downloaded_working_directory_files.append((pulsar, output_file))
+                if pulsar in self.missing_sources:
+                    # Like Galaxy's job script, keep the tool's regular output instead.
+                    continue
                 # Remove from full output_files list so don't try to download directly.
                 try:
                     self.output_files.remove(output_file)
@@ -246,15 +266,27 @@ class ResultsCollector:
                     "This is expected when the output dataset was purged or deleted "
                     "while the job was running.",
                     name,
-                    getattr(action, "url", None) or getattr(action, "path", action),
+                    _url_or_path(action),
                 )
                 return False
             if _allow_collect_failure(output_type, e):
+                if isinstance(e, FileNotFoundError):
+                    self.missing_sources.add(name)
                 log.warning(
-                    "Allowed failure in postprocessing, will not force job failure but generally indicates a tool"
-                    f" failure: {e}")
+                    "Allowed failure collecting output '%s' to %s, will not force job failure but generally"
+                    " indicates a tool failure: %s",
+                    name,
+                    getattr(action, "path", action),
+                    e,
+                )
             else:
                 raise
+
+
+def _url_or_path(action):
+    """Where ``action`` stages its file, as the log shows it: its URL's query holds the job key."""
+    url = getattr(action, "url", None)
+    return without_query(url) if url else getattr(action, "path", action)
 
 
 class DownloadExceptionTracker:

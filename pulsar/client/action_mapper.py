@@ -37,12 +37,14 @@ from .transport import (
     scp_get_file,
     scp_post_file,
 )
+from .transport.redact import without_query
 from .transport.tus import (
     tus_upload_file,
 )
 from .util import (
     copy_to_path,
     directory_files,
+    hardlink,
     unique_path_prefix,
 )
 
@@ -282,6 +284,10 @@ class FileActionMapper:
             self.__inject_ssh_properties(action)
 
     def __inject_url(self, action, file_type):
+        source_url = action.source.get("url")
+        if source_url:
+            action.url = source_url
+            return
         url_base = self.files_endpoint
         if not url_base:
             raise Exception(MISSING_FILES_ENDPOINT_ERROR)
@@ -309,6 +315,8 @@ UNSET_ACTION_KWD = "__UNSET__"
 
 class BaseAction:
     whole_directory_transfer_supported = False
+    # Staged path is the source file itself, so its mode must not be changed.
+    shares_source_inode = False
     action_spec: ClassVar[Dict[str, Any]] = {}
     action_type: str
 
@@ -370,6 +378,9 @@ class BaseAction:
         for key, value in as_dict.items():
             if key == "source":
                 continue
+            if key == "url" and value:
+                # Staging logs this description, and the query holds credentials.
+                value = without_query(value)
             if first:
                 first = False
             else:
@@ -450,6 +461,16 @@ class CopyAction(BaseAction):
     staging = STAGING_ACTION_LOCAL
 
 
+class HardlinkAction(BaseAction):
+    """Create hardlinks on the client for files on a shared filesystem.
+
+    Use only for path types that the job does not write to, such as ``input``.
+    """
+    action_type = "hardlink"
+    staging = STAGING_ACTION_LOCAL
+    shares_source_inode = True
+
+
 class RemoteCopyAction(BaseAction):
     """ This action indicates the Pulsar server should copy the file before
     execution via direct file system copy. This is like a CopyAction, but
@@ -474,6 +495,26 @@ class RemoteCopyAction(BaseAction):
             makedirs(parent_directory)
         with open(pulsar_path, "rb") as f:
             copy_to_path(f, destination)
+
+
+class RemoteHardlinkAction(BaseAction):
+    """Create hardlinks on the Pulsar server for files on a shared filesystem.
+
+    Use only for path types that the job does not write to, such as ``input``.
+    """
+    action_type = "remote_hardlink"
+    staging = STAGING_ACTION_REMOTE
+    shares_source_inode = True
+
+    @classmethod
+    def from_dict(cls, action_dict):
+        return cls(source=action_dict["source"])
+
+    def write_to_path(self, path):
+        hardlink(self.path, path)
+
+    def write_from_path(self, pulsar_path):
+        hardlink(pulsar_path, self.path)
 
 
 class BaseRemoteTransferAction(BaseAction):
@@ -641,6 +682,7 @@ class MessageAction:
     """
     action_type = "message"
     staging = STAGING_ACTION_DEFAULT
+    shares_source_inode = False
 
     def __init__(self, contents, client=None):
         self.contents = contents
@@ -671,6 +713,7 @@ class MessageAction:
 
 DICTIFIABLE_ACTION_CLASSES = [
     RemoteCopyAction,
+    RemoteHardlinkAction,
     RemoteTransferAction,
     RemoteTransferTusAction,
     MessageAction,
@@ -853,7 +896,9 @@ ACTION_CLASSES: List[Type[BaseAction]] = [
     RewriteAction,
     TransferAction,
     CopyAction,
+    HardlinkAction,
     RemoteCopyAction,
+    RemoteHardlinkAction,
     RemoteTransferAction,
     RemoteTransferTusAction,
     RemoteObjectStoreCopyAction,

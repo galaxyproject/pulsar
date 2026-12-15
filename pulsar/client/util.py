@@ -1,7 +1,11 @@
 import hashlib
 import json
+import logging
 import os.path
 import shutil
+import stat
+import tempfile
+import time
 from base64 import (
     b64decode as _b64decode,
     b64encode as _b64encode,
@@ -31,9 +35,14 @@ from threading import (
 )
 from weakref import WeakValueDictionary
 
+log = logging.getLogger(__name__)
+
 # TODO: move to galaxy.util so it doesn't have to be duplicated
 # twice in pulsar.
 BUFFER_SIZE = 4096
+
+DEFAULT_OUTPUT_COLLECTION_RETRIES = 3
+OUTPUT_COLLECTION_RETRY_SLEEP = 2
 
 
 def copy_to_path(object, path):
@@ -86,6 +95,60 @@ def copy(source, destination):
         if not os.path.exists(os.path.dirname(destination)):
             os.makedirs(os.path.dirname(destination))
         shutil.copyfile(source, destination)
+
+
+def is_executable(path):
+    return bool(os.stat(path).st_mode & 0o111)
+
+
+def add_executable_bits(path):
+    """Set an execute bit on ``path`` wherever it has the matching read bit.
+
+    Never widens what the destination umask granted.
+    """
+    path_mode = stat.S_IMODE(os.stat(path).st_mode)
+    executable = (path_mode & 0o444) >> 2
+    if executable & ~path_mode:
+        os.chmod(path, path_mode | executable)
+
+
+def hardlink(source, destination):
+    """Link a file into place, replacing an existing destination atomically."""
+    source = os.path.realpath(source)
+    destination = os.path.abspath(destination)
+    if source == destination:
+        return
+    ensure_directory(destination)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(destination)) as temp_dir:
+        temporary_link = os.path.join(temp_dir, "link")
+        os.link(source, temporary_link)
+        os.replace(temporary_link, destination)
+
+
+def retry_missing_source(operation, source, retries):
+    """Run ``operation``, retrying while the local file ``source`` looks missing.
+
+    A file a compute node wrote moments ago may not be visible yet if this
+    host's NFS client cached the directory, so FileNotFoundError is retried
+    ``retries`` times before it propagates. A negative ``retries`` counts as 0,
+    so ``operation`` always runs.
+    """
+    retries = max(0, retries)
+    for attempt in range(retries + 1):
+        try:
+            return operation()
+        except FileNotFoundError:
+            if attempt == retries:
+                raise
+            log.debug("Output source [%s] not found, retrying (%d/%d)",
+                      source, attempt + 1, retries)
+            time.sleep(OUTPUT_COLLECTION_RETRY_SLEEP)
+            # Opening the directory makes the NFS client revalidate it
+            # (close-to-open), which drops cached negative lookups.
+            try:
+                os.listdir(os.path.dirname(source))
+            except OSError:
+                pass
 
 
 def ensure_directory(file_path):
@@ -287,8 +350,11 @@ class MessageQueueUUIDStore:
             f.write(json.dumps(value))
 
     def __getitem__(self, key):
-        with open(self.__path(key)) as f:
-            return json.loads(f.read())
+        try:
+            with open(self.__path(key)) as f:
+                return json.loads(f.read())
+        except FileNotFoundError:
+            raise KeyError(key)
 
     def __delitem__(self, key):
         try:
@@ -298,8 +364,11 @@ class MessageQueueUUIDStore:
                 raise KeyError(key)
             raise
 
-    def keys(self):
+    def __iter__(self):
         return iter(listdir(self.__store))
+
+    def keys(self):
+        return iter(self)
 
     def get_time(self, key):
         try:

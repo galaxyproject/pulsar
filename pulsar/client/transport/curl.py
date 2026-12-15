@@ -2,6 +2,7 @@ import io
 import logging
 import os.path
 from contextlib import contextmanager
+from typing import Dict
 
 import requests
 
@@ -16,6 +17,11 @@ try:
 except ImportError:
     curl_available = False
 
+from . import requests as requests_transport
+from .redact import (
+    requests_errors_without_queries,
+    without_query,
+)
 from ..exceptions import PulsarClientTransportError
 
 PYCURL_UNAVAILABLE_MESSAGE = \
@@ -24,8 +30,14 @@ PYCURL_UNAVAILABLE_MESSAGE = \
 NO_SUCH_FILE_MESSAGE = "Attempt to post file %s to URL %s, but file does not exist."
 POST_FAILED_MESSAGE = "Failed to post_file properly for url %s, remote server returned status code of %s."
 GET_FAILED_MESSAGE = "Failed to get_file properly for url %s, remote server returned status code of %s."
+PUT_FAILED_MESSAGE = "Failed to put_file properly for url %s, remote server returned status code of %s."
 # Bounded explicitly: libcurl before 8.3 follows redirect loops forever by default.
 MAX_REDIRECTS = 5
+# Seconds to wait to connect, and between bytes of the response, when sizing a
+# partial download. Without it a server or proxy that accepts the connection but
+# never answers blocks the staging action, and the retry that would resume the
+# download never gets to run.
+GET_SIZE_TIMEOUT = 60
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +81,7 @@ def post_file(url, path):
     if not os.path.exists(path):
         # pycurl doesn't always produce a great exception for this,
         # wrap it in a better one.
-        message = NO_SUCH_FILE_MESSAGE % (path, url)
+        message = NO_SUCH_FILE_MESSAGE % (path, without_query(url))
         raise FileNotFoundError(message)
     with _curl_object_for_url(url) as c:
         c.setopt(c.HTTPPOST, [("file", (c.FORM_FILE, path.encode('ascii')))])
@@ -79,19 +91,71 @@ def post_file(url, path):
             raise PulsarClientTransportError(
                 code=PulsarClientTransportError.NOT_200,
                 transport_code=status_code,
-                transport_message=POST_FAILED_MESSAGE % (url, status_code),
+                transport_message=POST_FAILED_MESSAGE % (without_query(url), status_code),
             )
 
 
+def put_file(url, path, offset=0, size=None, headers=None) -> Dict[str, str]:
+    """PUT ``size`` bytes of ``path`` from ``offset`` (by default the rest of the file) to ``url``.
+
+    Sends an exact Content-Length, as presigned object store uploads require, and
+    returns the response headers (lower-cased names), e.g. a part's ETag.
+    """
+    if size is None:
+        size = os.path.getsize(path) - offset
+    response_headers: Dict[str, str] = {}
+
+    def record_header(line: bytes) -> None:
+        name, separator, value = line.decode("iso-8859-1").partition(":")
+        if separator:
+            response_headers[name.strip().lower()] = value.strip()
+
+    with open(path, "rb") as source, _curl_object_for_url(url) as c:
+        source.seek(offset)
+        # Targets come from Galaxy's answer: never let one write to file:// or another scheme.
+        c.setopt(c.PROTOCOLS, pycurl.PROTO_HTTP | pycurl.PROTO_HTTPS)
+        c.setopt(c.UPLOAD, 1)
+        c.setopt(c.READFUNCTION, requests_transport.FileRange(source, size).read)
+        c.setopt(c.INFILESIZE_LARGE, size)
+        # No "Expect: 100-continue": not every server or proxy in front of Galaxy answers it.
+        c.setopt(c.HTTPHEADER, [_header_line(name, value) for name, value in (headers or {}).items()] + ["Expect:"])
+        c.setopt(c.HEADERFUNCTION, record_header)
+        c.setopt(c.WRITEFUNCTION, lambda data: None)
+        c.setopt(c.CONNECTTIMEOUT, requests_transport.PUT_CONNECT_TIMEOUT)
+        # Abort a transfer that moves no bytes in either direction for this long.
+        c.setopt(c.LOW_SPEED_LIMIT, 1)
+        c.setopt(c.LOW_SPEED_TIME, requests_transport.PUT_STALL_TIMEOUT)
+        _perform(c)
+        status_code = int(c.getinfo(HTTP_CODE))
+        if not 200 <= status_code < 300:
+            raise PulsarClientTransportError(
+                code=PulsarClientTransportError.NOT_200,
+                transport_code=status_code,
+                transport_message=PUT_FAILED_MESSAGE % (without_query(url), status_code),
+            )
+    return response_headers
+
+
+def _header_line(name: str, value: str) -> str:
+    # libcurl drops a header written "Name:"; "Name;" sends it with an empty value.
+    return f"{name}: {value}" if value else f"{name};"
+
+
 def get_size(url) -> int:
-    with requests.head(url, headers={"accept-encoding": "identity"}, allow_redirects=True) as response:
+    with requests_errors_without_queries(url), requests.head(
+        url, headers={"accept-encoding": "identity"}, allow_redirects=True, timeout=GET_SIZE_TIMEOUT
+    ) as response:
         if response.status_code >= 299:
-            log.warning("Response to HEAD request for '%s' with status code %s, cannot resume download", url, response.status_code)
+            log.warning(
+                "Response to HEAD request for '%s' with status code %s, cannot resume download",
+                without_query(url),
+                response.status_code,
+            )
             return -1
         try:
             return int(response.headers["content-length"])
         except KeyError:
-            log.error("'content-length' header not sent for '%s', cannot resume download", url)
+            log.error("'content-length' header not sent for '%s', cannot resume download", without_query(url))
             return -1
 
 
@@ -113,7 +177,7 @@ def get_file(url, path: str):
         if not (resume_from and _resume_refused(exc)):
             raise
         # The partial file can never be completed from here.
-        log.info("server for %s cannot resume this transfer, downloading it again", url)
+        log.info("server for %s cannot resume this transfer, downloading it again", without_query(url))
         _download(url, path, 0)
 
 
@@ -130,12 +194,14 @@ def _download(url, path: str, resume_from: int):
     buf = _open_output(path, 'ab' if resume_from else 'wb')
     try:
         with _curl_object_for_url(url) as c:
-            c.setopt(c.WRITEFUNCTION, buf.write)
+            body = _SuccessBodyWriter(buf, success_codes)
+            c.setopt(c.HEADERFUNCTION, body.header)
+            c.setopt(c.WRITEFUNCTION, body.write)
             # Galaxy may redirect staging requests (e.g. to a presigned object store URL).
             c.setopt(c.FOLLOWLOCATION, 1)
             c.setopt(c.MAXREDIRS, MAX_REDIRECTS)
             if resume_from:
-                log.info('transfer of %s will resume at %s bytes', url, resume_from)
+                log.info('transfer of %s will resume at %s bytes', without_query(url), resume_from)
                 c.setopt(c.RESUME_FROM, resume_from)
             _perform(c)
             status_code = int(c.getinfo(HTTP_CODE))
@@ -143,10 +209,33 @@ def _download(url, path: str, resume_from: int):
                 raise PulsarClientTransportError(
                     code=PulsarClientTransportError.NOT_200,
                     transport_code=status_code,
-                    transport_message=GET_FAILED_MESSAGE % (url, status_code),
+                    transport_message=GET_FAILED_MESSAGE % (without_query(url), status_code),
                 )
     finally:
         buf.close()
+
+
+class _SuccessBodyWriter:
+    """Write a response body to ``buf`` only if its status is in ``success_codes``.
+
+    An error response's body (e.g. a proxy's 502 page) stays out of the file,
+    because a retry resumes the download after whatever the file holds. pycurl
+    refuses ``getinfo`` while a transfer runs, so the status comes from the
+    status line of each response (one per redirect).
+    """
+
+    def __init__(self, buf, success_codes):
+        self.buf = buf
+        self.success_codes = success_codes
+        self.status = None
+
+    def header(self, line: bytes):
+        if line.startswith(b"HTTP/"):
+            self.status = int(line.split()[1])
+
+    def write(self, data: bytes):
+        if self.status in self.success_codes:
+            self.buf.write(data)
 
 
 def _open_output(output_path, mode='wb'):
@@ -197,5 +286,6 @@ def _error_curl_to_pulsar(code):
 __all__ = [
     'PycurlTransport',
     'get_file',
-    'post_file'
+    'post_file',
+    'put_file',
 ]

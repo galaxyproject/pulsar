@@ -1,4 +1,6 @@
 """Tests for terminal status handling in :class:`StatefulManagerProxy`."""
+import os
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -6,21 +8,78 @@ from shutil import rmtree
 from unittest import mock
 
 import pytest
+import requests
 
+from pulsar import manager_endpoint_util
+from pulsar.client import (
+    action_mapper,
+    util as client_util,
+)
 from pulsar.managers import (
     stateful,
     status,
 )
 from pulsar.managers.queued import QueueManager
+from pulsar.managers.staging import pre as staging_pre
+from pulsar.managers.staging.failure import output_staging_failure
 from pulsar.managers.stateful import StatefulManagerProxy
 from .test_utils import (
     minimal_app_for_managers,
+    temp_directory,
     wait_for,
 )
 
 TEST_JOB_ID = "4"
 # An empty staging config exercises postprocessing without external transfers.
 TEST_LAUNCH_CONFIG = {"command_line": "true", "remote_staging": {}}
+# A non-empty setup list routes the job through the preprocessing thread.
+FAST_POLLING = {"staging_slot_poll_interval": .01}
+STAGING_LAUNCH_CONFIG = {
+    "command_line": "true",
+    "remote_staging": {"setup": [{"name": "input1", "type": "input", "action": {}}]},
+}
+# Galaxy's job files API takes the job key in the query string of every staging URL.
+JOB_KEY = "0123456789abcdef"
+FILES_ENDPOINT = f"https://galaxy.example.org/api/jobs/1/files?job_key={JOB_KEY}"
+
+
+def _input_staging_launch_config():
+    """Stage one input through Galaxy's job files API.
+
+    A new config for each use: staging pops ``path`` from the action, so a shared one
+    would fail every later test's staging with a ``KeyError``.
+    """
+    return {
+        "command_line": "true",
+        "remote_staging": {
+            "setup": [
+                {
+                    "name": "dataset_1.dat",
+                    "type": "input",
+                    "action": {
+                        "action_type": "remote_transfer",
+                        "path": "/galaxy/files/dataset_1.dat",
+                        "source": {"path": "/galaxy/files/dataset_1.dat"},
+                        "url": f"{FILES_ENDPOINT}&path=%2Fgalaxy%2Ffiles%2Fdataset_1.dat&file_type=input",
+                    },
+                }
+            ],
+        },
+    }
+
+
+# Stage one output through Galaxy's job files API.
+OUTPUT_STAGING_LAUNCH_CONFIG = {
+    "command_line": "true",
+    "remote_staging": {
+        "action_mapper": {"default_action": "remote_transfer", "files_endpoint": FILES_ENDPOINT},
+        "client_outputs": {
+            "working_directory": "/galaxy/jobs/1/working",
+            "job_directory": "/galaxy/jobs/1",
+            "output_files": ["/galaxy/files/dataset_2.dat"],
+        },
+    },
+}
 
 
 class _ScriptedStatusManager(QueueManager):
@@ -147,6 +206,126 @@ def test_failed_postprocessing_is_reported_to_clients_polling_for_status():
             _wait_for_callback(proxy)
         assert proxy.callbacks == [(status.FAILED, job_id)]
         assert proxy.get_status(job_id) == status.FAILED
+        _assert_galaxy_told(proxy, job_id, "output_staging_failed", "Failed to transfer output 'dataset_2.dat': OSError")
+
+
+def test_input_staging_failure_tells_galaxy_why():
+    with _proxy() as (proxy, manager), _galaxy_responds(502):
+        job_id = _launch_jobs(proxy, _input_staging_launch_config(), 1)[0]
+        _join_staging_threads()
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+        galaxy_status = _assert_galaxy_told(
+            proxy, job_id, "input_staging_failed", "Failed to transfer input 'dataset_1.dat': HTTP 502"
+        )
+        # The runner state carries the reason; the streams do not repeat it.
+        assert galaxy_status["job_stderr"] == ""
+        assert galaxy_status["stderr"] == ""
+
+
+def test_job_resubmitted_after_input_staging_failure_is_staged_again():
+    # Galaxy's resubmit rule for input_staging_failed sends the job back to the same Pulsar.
+    # Over REST or embedded the submission carries no resubmission_count, so Pulsar must
+    # not take it for a redelivery of the failed attempt.
+    with _proxy() as (proxy, manager):
+        job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
+        with _galaxy_responds(502):
+            manager_endpoint_util.submit_job(proxy, {"job_id": job_id, **_input_staging_launch_config()})
+            _join_staging_threads()
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+        assert proxy.runner_state_message(job_id) == "Failed to transfer input 'dataset_1.dat': HTTP 502"
+        assert _preprocessing_job_ids(proxy) == []
+
+        proxy.clean(job_id)
+        manager_endpoint_util.setup_job(proxy, job_id, "tool1", "1.0.0")
+        transfers = _HeldTransfers()
+        transfers.release.set()
+        with _held_input_staging(transfers):
+            manager_endpoint_util.submit_job(proxy, {"job_id": job_id, **_input_staging_launch_config()})
+            _join_staging_threads()
+        assert transfers.job_ids == [job_id]
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+        assert proxy.active_jobs.active_job_ids() == [job_id]
+
+
+def test_redelivered_setup_for_a_job_whose_input_staging_failed_is_ignored():
+    # A lost ack or a consumer reconnect redelivers the setup message, resubmission count and all.
+    with _proxy() as (proxy, manager):
+        job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
+        setup = {"job_id": job_id, "setup": True, **_input_staging_launch_config()}
+        with _galaxy_responds(502):
+            manager_endpoint_util.submit_job(proxy, setup)
+            _join_staging_threads()
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+
+        transfers = _HeldTransfers()
+        transfers.release.set()
+        with _held_input_staging(transfers):
+            manager_endpoint_util.submit_job(proxy, {**setup, **_input_staging_launch_config()})
+            _join_staging_threads()
+        assert transfers.job_ids == []
+        assert proxy.active_jobs.active_job_ids() == []
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+
+
+def test_launch_failure_after_staging_inputs_is_not_an_input_staging_failure():
+    transfers = _HeldTransfers()
+    transfers.release.set()
+    with _proxy(_FailingLaunchManager) as (proxy, manager), _held_input_staging(transfers):
+        job_id = _launch_jobs(proxy, STAGING_LAUNCH_CONFIG, 1)[0]
+        _join_staging_threads()
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+        assert proxy.runner_state(job_id) is None
+        galaxy_status = manager_endpoint_util.full_status(proxy, status.FAILED, job_id)
+        assert galaxy_status["job_stderr"] == "Test failure launching job"
+
+
+def test_output_staging_failure_tells_galaxy_why():
+    with _proxy() as (proxy, manager):
+        job_id = _launch_jobs(proxy, OUTPUT_STAGING_LAUNCH_CONFIG, 1)[0]
+        job_directory = manager.job_directory(job_id)
+        with open(job_directory.calculate_path("dataset_2.dat", "output"), "w") as fh:
+            fh.write("output")
+        manager.scripted_status = status.COMPLETE
+        with _galaxy_responds(502):
+            proxy.get_status(job_id)
+            _wait_for_callback(proxy)
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+        _assert_galaxy_told(
+            proxy, job_id, "output_staging_failed", "Failed to transfer output 'dataset_2.dat': HTTP 502"
+        )
+
+
+def test_retried_output_staging_failure_reports_the_latest_attempt():
+    with _launched_job() as (proxy, manager, job_id):
+        # Left by an attempt before a restart.
+        manager._record_runner_state(job_id, "output_staging_failed", "Failed to transfer output 'dataset_2.dat': HTTP 502")
+        manager.scripted_status = status.COMPLETE
+        with _postprocessing_failed():
+            proxy.get_status(job_id)
+            _wait_for_callback(proxy)
+        _assert_galaxy_told(proxy, job_id, "output_staging_failed", "Failed to transfer output 'dataset_2.dat': OSError")
+
+
+def test_output_staging_failure_keeps_a_different_earlier_reason():
+    # No manager records a reason for a completed job today; one that did would know more.
+    with _launched_job() as (proxy, manager, job_id):
+        manager._record_runner_state(job_id, "memory_limit_reached", "Out of memory")
+        manager.scripted_status = status.COMPLETE
+        with _postprocessing_failed():
+            proxy.get_status(job_id)
+            _wait_for_callback(proxy)
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+        _assert_galaxy_told(proxy, job_id, "memory_limit_reached", "Out of memory")
+
+
+def test_job_that_failed_to_run_is_not_an_output_staging_failure():
+    with _launched_job() as (proxy, manager, job_id):
+        manager.scripted_status = status.FAILED
+        with _postprocessing_failed():
+            proxy.get_status(job_id)
+            _wait_for_callback(proxy)
+        assert proxy.callbacks == [(status.FAILED, job_id)]
+        assert proxy.runner_state(job_id) is None
 
 
 def test_polling_stays_postprocessing_until_failed_outcome_is_persisted():
@@ -181,8 +360,7 @@ def test_polling_stays_postprocessing_until_failed_outcome_is_persisted():
 
 @pytest.mark.parametrize("failed_write", [stateful.JOB_FILE_POSTPROCESSED, stateful.JOB_FILE_POSTPROCESSING_FAILED])
 def test_postprocessing_publication_failure_notifies_and_remains_recoverable(failed_write):
-    app = minimal_app_for_managers()
-    try:
+    with _temporary_app() as app:
         with _proxy(app=app) as (proxy, manager):
             job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
             proxy.preprocess_and_launch(job_id, TEST_LAUNCH_CONFIG)
@@ -210,18 +388,16 @@ def test_postprocessing_publication_failure_notifies_and_remains_recoverable(fai
             assert proxy.callbacks == [(status.COMPLETE, job_id)]
             assert proxy.get_status(job_id) == status.COMPLETE
             _wait_for_postprocessing_index_cleared(proxy)
-    finally:
-        rmtree(app.staging_directory, ignore_errors=True)
 
 
 def test_postprocessing_redone_after_a_failed_attempt_reports_its_new_outcome():
-    app = minimal_app_for_managers()
-    try:
+    with _temporary_app() as app:
         with _proxy(app=app) as (proxy, manager):
             job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
             proxy.preprocess_and_launch(job_id, TEST_LAUNCH_CONFIG)
             _interrupt_postprocessing(proxy, manager, job_id)
             # Killed after recording a failed attempt, before marking postprocessing done.
+            manager._record_runner_state(job_id, "output_staging_failed", "Failed to transfer job outputs")
             manager.job_directory(job_id).store_metadata(stateful.JOB_FILE_POSTPROCESSING_FAILED, True)
 
         with _proxy(app=app) as (proxy, manager):
@@ -229,8 +405,8 @@ def test_postprocessing_redone_after_a_failed_attempt_reports_its_new_outcome():
             _wait_for_callback(proxy)
             assert proxy.callbacks == [(status.COMPLETE, job_id)]
             assert proxy.get_status(job_id) == status.COMPLETE
-    finally:
-        rmtree(app.staging_directory, ignore_errors=True)
+            assert proxy.runner_state(job_id) is None
+            assert proxy.runner_state_message(job_id) is None
 
 
 def test_cancelled_status_deactivates_without_notification():
@@ -266,6 +442,224 @@ def test_preprocessing_failure_is_reported_once():
         # No postprocessing or second callback is needed before launch.
         time.sleep(.1)
         assert proxy.callbacks == [(status.FAILED, job_id)]
+
+
+@pytest.mark.parametrize("max_concurrent,expected_peak", [(1, 1), (2, 2), (None, 3)])
+def test_staging_concurrency_is_capped_by_preprocess_max_concurrent(max_concurrent, expected_peak):
+    transfers = _HeldTransfers()
+    with _proxy(preprocess_max_concurrent=max_concurrent) as (proxy, manager), _held_input_staging(transfers):
+        job_ids = _launch_jobs(proxy, STAGING_LAUNCH_CONFIG, 3)
+        assert sorted(_preprocessing_job_ids(proxy)) == sorted(job_ids)
+        transfers.wait_for_started(expected_peak)
+        transfers.release.set()
+        transfers.wait_for_started(3)
+        wait_for(lambda: not _preprocessing_job_ids(proxy), "staging to finish", until=lambda done: done)
+    assert transfers.peak == expected_peak
+
+
+@pytest.mark.parametrize("max_concurrent,expected_peak", [(1, 1), (2, 2), (None, 3)])
+def test_staging_concurrency_is_capped_by_postprocess_max_concurrent(max_concurrent, expected_peak):
+    transfers = _HeldTransfers()
+    with _proxy(postprocess_max_concurrent=max_concurrent) as (proxy, manager):
+        job_ids = _launch_jobs(proxy, TEST_LAUNCH_CONFIG, 3)
+        manager.scripted_status = status.COMPLETE
+        with mock.patch.object(stateful, "postprocess", transfers):
+            for job_id in job_ids:
+                proxy.get_status(job_id)
+            transfers.wait_for_started(expected_peak)
+            assert sorted(_postprocessing_job_ids(proxy)) == sorted(job_ids)
+            transfers.release.set()
+            transfers.wait_for_started(3)
+            wait_for(lambda: len(proxy.callbacks) == 3, "terminal callbacks")
+    assert transfers.peak == expected_peak
+    assert sorted(proxy.callbacks) == sorted((status.COMPLETE, job_id) for job_id in job_ids)
+
+
+@pytest.mark.parametrize("return_code, expected_sleeps", [(None, 1), ("0", 1), ("104", 0)])
+def test_missing_work_dir_output_waits_output_collection_retries(return_code, expected_sleeps):
+    """A from_work_dir output the tool never wrote costs only the configured NFS
+    revalidations, none when the tool exited non-zero, and the job still completes."""
+    with temp_directory() as client_directory, _proxy(output_collection_retries="1") as (proxy, manager):
+        galaxy_working_directory = os.path.join(client_directory, "working")
+        galaxy_output = os.path.join(client_directory, "dataset_1.dat")
+        launch_config = {
+            "command_line": "true",
+            "remote_staging": {
+                "action_mapper": {"default_action": "remote_copy"},
+                "client_outputs": {
+                    "working_directory": galaxy_working_directory,
+                    "output_files": [galaxy_output],
+                    "work_dir_outputs": [[os.path.join(galaxy_working_directory, "Log.final.out"), galaxy_output]],
+                },
+            },
+        }
+        job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
+        proxy.preprocess_and_launch(job_id, launch_config)
+        if return_code is not None:
+            manager.job_directory(job_id).write_file("return_code", return_code)
+        manager.scripted_status = status.COMPLETE
+        with mock.patch.object(client_util, "time") as nfs_time:
+            proxy.get_status(job_id)
+            _wait_for_callback(proxy)
+        assert proxy.callbacks == [(status.COMPLETE, job_id)]
+        assert nfs_time.sleep.call_args_list == [mock.call(client_util.OUTPUT_COLLECTION_RETRY_SLEEP)] * expected_sleeps
+        assert not os.path.exists(galaxy_output)
+
+
+@pytest.mark.parametrize("option", ["preprocess_max_concurrent", "postprocess_max_concurrent"])
+@pytest.mark.parametrize("value", [0, -1, "0"])
+def test_staging_cap_below_one_is_rejected_at_startup(option, value):
+    with _temporary_app() as app:
+        manager = _ScriptedStatusManager("test", app, num_concurrent_jobs=0)
+        with pytest.raises(ValueError, match=option):
+            StatefulManagerProxy(manager, **{option: value})
+
+
+@pytest.mark.parametrize("value", [-1, "-1"])
+def test_negative_output_collection_retries_is_rejected_at_startup(value):
+    with _temporary_app() as app:
+        manager = _ScriptedStatusManager("test", app, num_concurrent_jobs=0)
+        with pytest.raises(ValueError, match="output_collection_retries"):
+            StatefulManagerProxy(manager, output_collection_retries=value)
+
+
+def test_shutdown_leaves_jobs_queued_for_preprocessing_to_recovery():
+    transfers = _HeldTransfers()
+    with _temporary_app() as app:
+        with _proxy(app=app, preprocess_max_concurrent=1, **FAST_POLLING) as (proxy, manager):
+            with _held_input_staging(transfers):
+                job_ids = _launch_jobs(proxy, STAGING_LAUNCH_CONFIG, 3)
+                transfers.wait_for_started(1)
+                waiting = [job_id for job_id in job_ids if job_id != transfers.job_ids[0]]
+
+                proxy.shutdown()
+                transfers.release.set()
+                _join_staging_threads()
+
+            assert len(transfers.job_ids) == 1
+            assert sorted(_preprocessing_job_ids(proxy)) == sorted(waiting)
+            for job_id in waiting:
+                job_directory = manager.job_directory(job_id)
+                assert not job_directory.has_metadata(stateful.JOB_FILE_PREPROCESSED)
+                assert not job_directory.has_metadata(stateful.JOB_FILE_PREPROCESSING_FAILED)
+            assert proxy.callbacks == []
+
+        recovered = _HeldTransfers()
+        recovered.release.set()
+        with _proxy(app=app) as (proxy, manager):
+            with _held_input_staging(recovered):
+                proxy.recover_active_jobs()
+                _join_staging_threads()
+            assert sorted(recovered.job_ids) == sorted(waiting)
+            for job_id in waiting:
+                assert manager.job_directory(job_id).has_metadata(stateful.JOB_FILE_PREPROCESSED)
+
+
+def test_shutdown_leaves_jobs_queued_for_postprocessing_to_recovery():
+    transfers = _HeldTransfers()
+    with _temporary_app() as app:
+        with _proxy(app=app, postprocess_max_concurrent=1, **FAST_POLLING) as (proxy, manager):
+            job_ids = _launch_jobs(proxy, TEST_LAUNCH_CONFIG, 2)
+            manager.scripted_status = status.COMPLETE
+            with mock.patch.object(stateful, "postprocess", transfers):
+                for job_id in job_ids:
+                    proxy.get_status(job_id)
+                transfers.wait_for_started(1)
+                waiting = next(job_id for job_id in job_ids if job_id != transfers.job_ids[0])
+
+                proxy.shutdown()
+                transfers.release.set()
+                _join_staging_threads()
+
+            assert len(transfers.job_ids) == 1
+            assert _postprocessing_job_ids(proxy) == [waiting]
+            job_directory = manager.job_directory(waiting)
+            assert not job_directory.has_metadata(stateful.JOB_FILE_POSTPROCESSED)
+            assert not job_directory.has_metadata(stateful.JOB_FILE_POSTPROCESSING_FAILED)
+            assert (status.FAILED, waiting) not in proxy.callbacks
+
+        with _proxy(app=app) as (proxy, manager):
+            proxy.recover_active_jobs()
+            _wait_for_callback(proxy)
+            assert proxy.callbacks == [(status.COMPLETE, waiting)]
+            _wait_for_postprocessing_index_cleared(proxy)
+
+
+def test_job_killed_while_queued_for_a_slot_is_neither_staged_nor_launched():
+    transfers = _HeldTransfers()
+    with _proxy(preprocess_max_concurrent=1, **FAST_POLLING) as (proxy, manager):
+        with _held_input_staging(transfers):
+            job_ids = _launch_jobs(proxy, STAGING_LAUNCH_CONFIG, 2)
+            transfers.wait_for_started(1)
+            staging = transfers.job_ids[0]
+            killed = next(job_id for job_id in job_ids if job_id != staging)
+
+            proxy.kill(killed)
+
+            # Leaves the queue while the only slot is still taken.
+            wait_for(
+                lambda: _preprocessing_job_ids(proxy) == [staging],
+                "the killed job to leave the preprocessing index",
+            )
+            transfers.release.set()
+            _join_staging_threads()
+
+        assert transfers.job_ids == [staging]
+        assert not manager.job_directory(killed).has_metadata(stateful.JOB_FILE_PREPROCESSED)
+        # Clients poll until they are told the job is over.
+        assert proxy.get_status(killed) == status.CANCELLED
+        assert manager.job_directory(staging).has_metadata(stateful.JOB_FILE_PREPROCESSED)
+
+
+def test_job_killed_mid_staging_stops_and_does_not_launch():
+    transfers = _HeldTransfers()
+    two_files = {"name": "input2", "type": "input", "action": {}}
+    launch_config = {
+        **STAGING_LAUNCH_CONFIG,
+        "remote_staging": {"setup": STAGING_LAUNCH_CONFIG["remote_staging"]["setup"] + [two_files]},
+    }
+    with _proxy() as (proxy, manager), _held_input_staging(transfers):
+        job_id = _launch_jobs(proxy, launch_config, 1)[0]
+        transfers.wait_for_started(1)
+
+        proxy.kill(job_id)
+        transfers.release.set()
+        _join_staging_threads()
+
+        assert len(transfers.job_ids) == 1
+        assert not manager.job_directory(job_id).has_metadata(stateful.JOB_FILE_PREPROCESSED)
+        assert proxy.get_status(job_id) == status.CANCELLED
+
+
+def test_kill_still_reaches_a_process_launched_before_preprocessing_was_marked_done():
+    process = subprocess.Popen(["sleep", "60"])
+    try:
+        with _proxy() as (proxy, manager):
+            job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
+            manager._record_pid(job_id, process.pid)
+            proxy.kill(job_id)
+            assert process.wait(5) != 0
+    finally:
+        process.kill()
+
+
+def test_killing_a_finished_job_does_not_cancel_its_output_staging():
+    with _launched_job() as (proxy, manager, job_id):
+        manager._finish_execution(job_id)
+        proxy.kill(job_id)
+        assert not manager._was_cancelled(job_id)
+
+
+def test_job_arriving_after_shutdown_does_not_start_staging():
+    transfers = _HeldTransfers()
+    transfers.release.set()
+    with _proxy(preprocess_max_concurrent=1, **FAST_POLLING) as (proxy, manager), _held_input_staging(transfers):
+        job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
+        proxy.shutdown()
+        proxy.preprocess_and_launch(job_id, STAGING_LAUNCH_CONFIG)
+        _join_staging_threads()
+        assert transfers.job_ids == []
+        assert _preprocessing_job_ids(proxy) == [job_id]
 
 
 def test_monitor_can_start_after_external_job_recovery():
@@ -313,8 +707,7 @@ def test_postprocessing_job_is_tracked_as_active():
 
 
 def test_recover_active_jobs_redrives_interrupted_postprocessing():
-    app = minimal_app_for_managers()
-    try:
+    with _temporary_app() as app:
         with _proxy(app=app) as (proxy, manager):
             job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
             proxy.preprocess_and_launch(job_id, TEST_LAUNCH_CONFIG)
@@ -328,8 +721,6 @@ def test_recover_active_jobs_redrives_interrupted_postprocessing():
                 stateful.JOB_FILE_POSTPROCESSED
             )
             _wait_for_postprocessing_index_cleared(proxy)
-    finally:
-        rmtree(app.staging_directory, ignore_errors=True)
 
 
 def test_job_killed_between_indexes_is_not_rerun():
@@ -339,8 +730,7 @@ def test_job_killed_between_indexes_is_not_rerun():
     removes it from the launched index, so a kill lands in a window where it is
     in both. Recovering it as a launched job would re-run the tool.
     """
-    app = minimal_app_for_managers()
-    try:
+    with _temporary_app() as app:
         with _proxy(_RecordingRecoveryManager, app=app) as (proxy, manager):
             job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
             proxy.preprocess_and_launch(job_id, TEST_LAUNCH_CONFIG)
@@ -353,8 +743,6 @@ def test_job_killed_between_indexes_is_not_rerun():
             assert manager.recovered == []
             assert proxy.active_jobs.active_job_ids() == []
             _wait_for_postprocessing_index_cleared(proxy)
-    finally:
-        rmtree(app.staging_directory, ignore_errors=True)
 
 
 def test_terminal_job_left_in_launched_index_is_postprocessed():
@@ -363,8 +751,7 @@ def test_terminal_job_left_in_launched_index_is_postprocessed():
     The job is only in the launched index, but its outputs still need staging -
     and the runner's recovery would re-run it.
     """
-    app = minimal_app_for_managers()
-    try:
+    with _temporary_app() as app:
         with _proxy(_RecordingRecoveryManager, app=app) as (proxy, manager):
             job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
             proxy.preprocess_and_launch(job_id, TEST_LAUNCH_CONFIG)
@@ -379,13 +766,10 @@ def test_terminal_job_left_in_launched_index_is_postprocessed():
             assert proxy.callbacks == [(status.COMPLETE, job_id)]
             assert manager.recovered == []
             assert proxy.active_jobs.active_job_ids() == []
-    finally:
-        rmtree(app.staging_directory, ignore_errors=True)
 
 
 def test_interrupted_postprocessing_is_not_reported_lost():
-    app = minimal_app_for_managers()
-    try:
+    with _temporary_app() as app:
         with _proxy(app=app) as (proxy, manager):
             job_id = proxy.setup_job(TEST_JOB_ID, "tool1", "1.0.0")
             proxy.preprocess_and_launch(job_id, TEST_LAUNCH_CONFIG)
@@ -396,12 +780,20 @@ def test_interrupted_postprocessing_is_not_reported_lost():
             _wait_for_callback(proxy)
             assert (status.LOST, job_id) not in proxy.callbacks
             assert proxy.get_status(job_id) == status.COMPLETE
+
+
+@contextmanager
+def _temporary_app():
+    """An app that can outlive one proxy, for tests that restart Pulsar over its state."""
+    app = minimal_app_for_managers()
+    try:
+        yield app
     finally:
         rmtree(app.staging_directory, ignore_errors=True)
 
 
 @contextmanager
-def _proxy(manager_class=_ScriptedStatusManager, app=None):
+def _proxy(manager_class=_ScriptedStatusManager, app=None, **proxy_options):
     """Yield a proxy, owning the app whose staging directory it uses.
 
     Pass ``app`` to build a second proxy over state a first one left behind -
@@ -411,7 +803,7 @@ def _proxy(manager_class=_ScriptedStatusManager, app=None):
     if owns_app:
         app = minimal_app_for_managers()
     manager = manager_class("test", app, num_concurrent_jobs=0)
-    proxy = _RecordingStatefulManagerProxy(manager)
+    proxy = _RecordingStatefulManagerProxy(manager, **proxy_options)
     try:
         yield proxy, manager
     finally:
@@ -461,10 +853,90 @@ def _postprocessing_failed():
 
     def failed_postprocess(*args, **kwds):
         real_postprocess(*args, **kwds)
-        return False
+        # What the real ``postprocess`` raises when an output could not be staged out.
+        raise output_staging_failure([("dataset_2.dat", OSError())])
 
     with mock.patch.object(stateful, "postprocess", failed_postprocess):
         yield
+
+
+@contextmanager
+def _galaxy_responds(status_code):
+    """Fail every transfer to or from Galaxy as the requests transport does, URL and all."""
+    def fail(url, path):
+        response = requests.Response()
+        response.status_code = status_code
+        response.url = url
+        raise requests.HTTPError(f"{status_code} Server Error: Bad Gateway for url: {url}", response=response)
+
+    with mock.patch.object(action_mapper, "get_file", fail), mock.patch.object(action_mapper, "post_file", fail):
+        yield
+
+
+def _assert_galaxy_told(proxy, job_id, runner_state, runner_state_message):
+    galaxy_status = manager_endpoint_util.full_status(proxy, status.FAILED, job_id)
+    assert galaxy_status["runner_state"] == runner_state
+    assert galaxy_status["runner_state_message"] == runner_state_message
+    # Nowhere Galaxy shows the user.
+    for shown in ("runner_state_message", "stdout", "stderr", "job_stdout", "job_stderr"):
+        assert JOB_KEY not in (galaxy_status[shown] or ""), shown
+    return galaxy_status
+
+
+class _HeldTransfers:
+    """Holds each transfer until released, recording which jobs got that far.
+
+    Pass it as ``postprocess`` to replace that step whole, or use ``_held_input_staging``
+    to run the real ``preprocess`` with this as the file action.
+    """
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.job_ids = []
+        self.peak = 0
+        self._running = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, job_directory, *args, **kwds):
+        self._hold(os.path.basename(job_directory.path))
+        return True
+
+    def write_to_path(self, path):
+        # <staging directory>/<job id>/inputs/<name>
+        self._hold(path.split(os.sep)[-3])
+
+    def _hold(self, job_id):
+        with self._lock:
+            self.job_ids.append(job_id)
+            self._running += 1
+            self.peak = max(self.peak, self._running)
+        self.release.wait(5)
+        with self._lock:
+            self._running -= 1
+
+    def wait_for_started(self, count):
+        """Wait for exactly ``count`` transfers, then check no more start."""
+        wait_for(lambda: len(self.job_ids) == count, f"{count} transfers to start")
+        time.sleep(.2)
+        assert len(self.job_ids) == count
+
+
+def _launch_jobs(proxy, launch_config, count):
+    job_ids = [proxy.setup_job(str(i), "tool1", "1.0.0") for i in range(1, count + 1)]
+    for job_id in job_ids:
+        proxy.preprocess_and_launch(job_id, launch_config)
+    return job_ids
+
+
+def _held_input_staging(transfers):
+    return mock.patch.object(staging_pre, "from_dict", return_value=transfers)
+
+
+def _join_staging_threads(timeout=5):
+    for thread in threading.enumerate():
+        if "[action=preprocess]" in thread.name or "[action=postprocess]" in thread.name:
+            thread.join(timeout)
+            assert not thread.is_alive(), f"{thread.name} did not finish"
 
 
 def _wait_for_callback(proxy, timeout=5):
@@ -478,6 +950,10 @@ def _wait_for_postprocessing_index_cleared(proxy, timeout=5):
         until=lambda job_ids: job_ids == [],
         timeout=timeout,
     )
+
+
+def _preprocessing_job_ids(proxy):
+    return proxy.active_jobs.active_job_ids(active_status=stateful.ACTIVE_STATUS_PREPROCESSING)
 
 
 def _postprocessing_job_ids(proxy):

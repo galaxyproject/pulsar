@@ -68,7 +68,12 @@ per-user access to CVMFS repositories. Pulsar can utilize it for each job via a
            - singularity.galaxyproject.org
 
 ``path`` is the cvmfsexec self-contained distribution, and ``repositories``
-lists the CVMFS repositories to mount for the job. Two modes are supported:
+lists the CVMFS repositories to mount for the job. In both modes Pulsar copies
+``path`` into each job directory (or, in ``namespace`` mode, into
+``launcher_dir``, see below) and runs that copy, which extracts its
+``.cvmfsexec`` tree (mount root, sockets and cache) there, so ``path`` must be
+the self-extracting distribution built with ``makedist -o``, not the
+``cvmfsexec`` script of an unpacked one. Two modes are supported:
 
 ``namespace``
     cvmfsexec mounts the repositories into a mount namespace so they are
@@ -88,6 +93,52 @@ lists the CVMFS repositories to mount for the job. Two modes are supported:
 ``namespace`` is the preferred mode; ``mountrepo`` should typically only be used
 when unprivileged user namespaces and fuse mounts are not enabled on the compute
 nodes, as discussed in the cvmfsexec_ documentation.
+
+In ``namespace`` mode, ``launcher_dir`` places each job's copy of the launcher,
+and with it the ``.cvmfsexec`` tree (mount root, sockets and default cache),
+outside the job directory. Use it when job directories live on a shared
+filesystem (NFS, Lustre, GPFS): the cvmfsexec README recommends local disk for
+the cache, because its many file accesses and locks can overwhelm a shared
+filesystem. With the default per-job cache, every job downloads and writes the
+repository catalogs it touches; for ``singularity.galaxyproject.org`` the
+catalog of ``/all`` alone is about 650 MB.
+
+``launcher_dir`` takes an absolute path or one starting with an environment
+variable that is set on the compute node, such as ``$TMPDIR``. The directory
+must already exist on the compute node; Pulsar does not create it. Each job
+creates a fresh directory there with ``mktemp -d`` (``cvmfsexec-XXXXXX``, mode
+0700), prints it to the job's stderr, and removes it when the job ends.
+
+``$TMPDIR`` is often not node-local inside a Pulsar job: Pulsar's job script
+sets it to ``<job directory>/tmp`` when the node sets none of ``TMPDIR``,
+``TMP`` or ``TEMP``, and Galaxy destinations commonly set ``TMPDIR`` to the
+job's temporary directory as well.
+
+Prefer a per-job scratch directory that the scheduler creates on local disk
+and removes after the job, such as the private ``/tmp`` of Slurm's
+``job_container/tmpfs`` plugin, HTCondor's ``$_CONDOR_SCRATCH_DIR``, or a
+site variable such as RWTH's ``$TMPSESS``. The scheduler then removes the
+launcher copy and its cache however the job ends.
+
+A fixed node-local path such as ``/local/scratch`` also works, but a job that
+is killed with SIGKILL (after the scheduler's grace period, by the OOM killer,
+or when the node fails) cannot run its cleanup. Its ``cvmfsexec-XXXXXX``
+directory, cache included, then stays behind, so clean such a path with a
+node-level rule (for example ``systemd-tmpfiles``) or a scheduler epilog.
+
+Check the ``cvmfsexec: launcher in`` line in the job's stderr to see where the
+launcher ran:
+
+.. code-block:: yaml
+
+   cvmfsexec:
+     mode: namespace
+     path: /path/to/cvmfsexec
+     # Better: a per-job directory the scheduler sets, see above.
+     launcher_dir: /local/scratch
+     repositories:
+       - data.galaxyproject.org
+       - singularity.galaxyproject.org
 
 Building the self-contained distribution
 ''''''''''''''''''''''''''''''''''''''''
@@ -121,9 +172,13 @@ build the distribution on your Pulsar server for you. For a complete production
 example, see how usegalaxy.org `configures and deploys cvmfsexec
 <https://github.com/galaxyproject/infrastructure-playbook/blob/4666707a5cfd7587ed5e9ec8f3c7a6b43933b0cb/group_vars/hpc_pulsar_servers/vars.yaml#L188>`_.
 
-In HPC scenarios with a shared scratch filesystem, configuring a CVMFS `alien
-cache <https://cvmfs.readthedocs.io/en/stable/cpt-configure.html#alien-cache>`_
-can be beneficial.
+Because each job runs its own extracted copy, by default each job also starts
+with an empty CVMFS cache inside its job directory, and downloads the container
+images and reference data it uses again. To keep a warm cache shared between
+jobs, configure a CVMFS `alien cache
+<https://cvmfs.readthedocs.io/en/stable/cpt-configure.html#alien-cache>`_ on a
+shared scratch filesystem, or set ``CVMFS_CACHE_BASE`` in
+``dist/etc/cvmfs/default.local`` to a node-local directory.
 
 The ``cvmfsexec`` option can also be set (or overridden) per Galaxy job
 destination via a ``cvmfsexec`` param with the same structure.
@@ -372,6 +427,13 @@ A Galaxy job configuration (job_conf.yml) for using GCP with Pulsar and RabbitMQ
             #walltime_limit: 216000
             # GCP Credentials setup.
             #credentials_file: ~/.config/gcloud/application_default_credentials.json
+            # Batch jobs are named <job_id_prefix>-<galaxy job id>. The prefix defaults to
+            # "pulsar" (or "pulsar-<galaxy_instance_id>") and must follow GCP job name
+            # rules: lowercase letters, digits and hyphens, starting with a letter.
+            #job_id_prefix: pulsar
+            # What stopping a job in Galaxy does to the Batch job: "delete" (default) removes
+            # it, "cancel" stops its VMs but keeps the job record and its Cloud Logging output.
+            #gcp_kill_action: delete
             pulsar_app_config:
                # RabbitMQ URL the execute nodes should use to connect to the AMQP server.
                message_queue_url: <amqp_url>

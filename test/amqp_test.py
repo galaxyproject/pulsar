@@ -1,5 +1,7 @@
 """Tests for ``pulsar.client.amqp_exchange``."""
 
+import functools
+import os
 import threading
 import time
 
@@ -9,6 +11,8 @@ from pulsar.client import (
     amqp_exchange,
     amqp_exchange_factory,
 )
+from pulsar.client.manager import MessageQueueClientManager
+from pulsar.client.util import MessageQueueUUIDStore
 from .test_utils import (
     skip_unless_module,
 )
@@ -283,6 +287,222 @@ def test_publish_kwds_explicit_retry_policy_wins_over_defaults():
     assert publish_kwds["retry_policy"]["interval_start"] == 7
     # Non-overridden defaults are still filled in.
     assert publish_kwds["retry_policy"]["interval_max"] == amqp_exchange_factory.DEFAULT_PUBLISH_RETRY_POLICY["interval_max"]
+
+
+class StoreSharedWithAnotherHandler(MessageQueueUUIDStore):
+    """Publish store in which a second process acknowledges a UUID mid-scan.
+
+    Galaxy job handlers share the publish store directory, and whichever handler
+    consumes an acknowledgement removes its UUID. ``acknowledge(uuid, after)``
+    arranges for a second store on the same directory to remove ``uuid`` right
+    after this store has listed it, read its time or read its payload.
+    """
+
+    def __init__(self, persistence_directory):
+        super().__init__(persistence_directory)
+        self.other_handler_store = MessageQueueUUIDStore(persistence_directory)
+        self.acknowledged_uuid = None
+        self.acknowledged_after = None
+
+    def acknowledge(self, uuid, after):
+        self.acknowledged_uuid = uuid
+        self.acknowledged_after = after
+
+    def __other_handler_acknowledges(self, uuid, after):
+        if uuid is not None and uuid == self.acknowledged_uuid and after == self.acknowledged_after:
+            del self.other_handler_store[uuid]
+            self.acknowledged_uuid = None
+
+    def __iter__(self):
+        listed = super().__iter__()
+        self.__other_handler_acknowledges(self.acknowledged_uuid, "listing")
+        return listed
+
+    def get_time(self, key):
+        mtime = super().get_time(key)
+        self.__other_handler_acknowledges(key, "get_time")
+        return mtime
+
+    def __getitem__(self, key):
+        payload = super().__getitem__(key)
+        self.__other_handler_acknowledges(key, "payload_read")
+        return payload
+
+
+@skip_unless_module("kombu")
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("acknowledged_after", ["listing", "get_time", "payload_read"])
+def test_republish_survives_acknowledgement_by_another_handler(tmp_path, acknowledged_after):
+    """A UUID another handler acknowledges during the scan used to raise
+    KeyError and end the acknowledgement manager thread, so that handler never
+    republished an unacknowledged message again.
+    """
+    exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, f"ack_race_{acknowledged_after}")
+    # Attached after construction so that no acknowledgement manager thread
+    # scans the store concurrently with the call under test.
+    store = StoreSharedWithAnotherHandler(str(tmp_path))
+    exchange.publish_uuid_store = store
+    with exchange.connection(exchange.url) as connection:
+        setup_queue = exchange._PulsarExchange__queue("setup")(connection.default_channel)
+        setup_queue.declare()
+        exchange.publish("setup", {"job_id": "1"})
+        exchange.publish("setup", {"job_id": "2"})
+        acknowledged_uuid, unacknowledged_uuid = sorted(store)
+        long_ago = time.time() - 10 * amqp_exchange.DEFAULT_REPUBLISH_TIME
+        for uuid in (acknowledged_uuid, unacknowledged_uuid):
+            os.utime(tmp_path / "acknowledge_uuids" / uuid, (long_ago, long_ago))
+        store.acknowledge(acknowledged_uuid, after=acknowledged_after)
+        failed = set()
+
+        exchange.republish_unacknowledged(failed)
+
+        assert list(store) == [unacknowledged_uuid]
+        assert store.get_time(unacknowledged_uuid) > long_ago
+        assert failed == set()
+        republished = []
+        message = setup_queue.get(no_ack=True)
+        while message is not None:
+            if message.payload.get(amqp_exchange.ACK_FORCE_NOACK_KEY):
+                republished.append(message.payload[amqp_exchange.ACK_UUID_KEY])
+            message = setup_queue.get(no_ack=True)
+        if acknowledged_after == "payload_read":
+            # Its payload was already loaded, so it goes out once more; the
+            # consumer drops the duplicate.
+            assert sorted(republished) == [acknowledged_uuid, unacknowledged_uuid]
+        else:
+            assert republished == [unacknowledged_uuid]
+
+
+def wait_for(condition, timeout=5):
+    deadline = time.time() + timeout
+    while not condition():
+        assert time.time() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def drain(exchange, connection, name):
+    """Payloads of the messages waiting on queue ``name``, removing them."""
+    queue = exchange._PulsarExchange__queue(name)(connection.default_channel)
+    queue.declare()
+    payloads = []
+    message = queue.get(no_ack=True)
+    while message is not None:
+        payloads.append(message.payload)
+        message = queue.get(no_ack=True)
+    return payloads
+
+
+def pulsar_and_galaxy(tmp_path, manager_name):
+    """A Pulsar server exchange and the Galaxy client manager consuming its status updates."""
+    pulsar_exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, manager_name, republish_time=0)
+    # Attached after construction so that no acknowledgement manager thread
+    # republishes behind the test's back.
+    pulsar_exchange.publish_uuid_store = MessageQueueUUIDStore(str(tmp_path / "pulsar"))
+    client_manager = MessageQueueClientManager(
+        TEST_CONNECTION,
+        manager=manager_name,
+        amqp_acknowledge=True,
+        persistence_directory=str(tmp_path / "galaxy"),
+    )
+    return pulsar_exchange, client_manager
+
+
+@skip_unless_module("kombu")
+@pytest.mark.timeout(15)
+def test_status_update_failing_in_galaxy_is_published_again(tmp_path):
+    """Galaxy used to acknowledge a status update before handling it, so Pulsar
+    never sent one again that Galaxy failed to handle, for instance while its
+    database was unreachable, and the job stayed running in Galaxy forever.
+    """
+    pulsar_exchange, client_manager = pulsar_and_galaxy(tmp_path, "status_redelivery")
+    consume_store = client_manager.exchange.consume_uuid_store
+    attempts = []
+
+    def galaxy_callback(body):
+        attempts.append(body["status"])
+        if len(attempts) == 1:
+            raise Exception("server closed the connection unexpectedly")
+
+    with pulsar_exchange.connection(pulsar_exchange.url) as connection:
+        drain(pulsar_exchange, connection, "status_update")
+        drain(pulsar_exchange, connection, "status_update_ack")
+        client_manager.ensure_has_status_update_callback(galaxy_callback)
+        try:
+            pulsar_exchange.publish("status_update", {"job_id": "1", "status": "complete"})
+            (status_uuid,) = list(pulsar_exchange.publish_uuid_store)
+            wait_for(lambda: len(attempts) == 1)
+            # Recorded while the callback ran, forgotten when it failed.
+            wait_for(lambda: list(consume_store) == [])
+
+            pulsar_exchange.republish_unacknowledged(set())
+            wait_for(lambda: len(attempts) == 2)
+            wait_for(lambda: list(consume_store) == [status_uuid])
+            acknowledgements = []
+            wait_for(lambda: acknowledgements.extend(drain(pulsar_exchange, connection, "status_update_ack")) or acknowledgements)
+            # Only the attempt that succeeded acknowledged the message.
+            assert acknowledgements == [{amqp_exchange.ACK_UUID_RESPONSE_KEY: status_uuid}]
+
+            # Acknowledgement lost, Pulsar publishes it once more: Galaxy
+            # acknowledges it again without handling it again.
+            pulsar_exchange.republish_unacknowledged(set())
+            wait_for(lambda: acknowledgements.extend(drain(pulsar_exchange, connection, "status_update_ack")) or len(acknowledgements) == 2)
+            assert acknowledgements[1] == {amqp_exchange.ACK_UUID_RESPONSE_KEY: status_uuid}
+            assert attempts == ["complete", "complete"]
+        finally:
+            client_manager.shutdown(ensure_cleanup=True)
+
+
+@skip_unless_module("kombu")
+@pytest.mark.timeout(15)
+def test_status_update_failing_in_galaxy_without_acknowledgements_keeps_consumer_alive():
+    """Without acknowledgements nothing publishes a failed update again, but
+    the consumer must go on handling the next ones.
+    """
+    pulsar_exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, "status_noack")
+    client_manager = MessageQueueClientManager(TEST_CONNECTION, manager="status_noack")
+    attempts = []
+
+    def galaxy_callback(body):
+        attempts.append(body["job_id"])
+        if body["job_id"] == "1":
+            raise Exception("server closed the connection unexpectedly")
+
+    with pulsar_exchange.connection(pulsar_exchange.url) as connection:
+        drain(pulsar_exchange, connection, "status_update")
+        client_manager.ensure_has_status_update_callback(galaxy_callback)
+        try:
+            pulsar_exchange.publish("status_update", {"job_id": "1", "status": "complete"})
+            pulsar_exchange.publish("status_update", {"job_id": "2", "status": "complete"})
+            wait_for(lambda: attempts == ["1", "2"])
+            assert client_manager.callback_thread.is_alive()
+        finally:
+            client_manager.shutdown(ensure_cleanup=True)
+
+
+@skip_unless_module("kombu")
+@pytest.mark.timeout(15)
+def test_status_update_reaching_shut_down_client_manager_is_not_acknowledged(tmp_path):
+    """The requeued message used to be acknowledged and its UUID recorded, so
+    the next consumer skipped it as already handled.
+    """
+    pulsar_exchange, client_manager = pulsar_and_galaxy(tmp_path, "status_inactive")
+    client_manager.shutdown()
+    attempts = []
+    handle_message = client_manager.exchange._PulsarExchange__handle_message
+    with pulsar_exchange.connection(pulsar_exchange.url) as connection:
+        drain(pulsar_exchange, connection, "status_update")
+        drain(pulsar_exchange, connection, "status_update_ack")
+        pulsar_exchange.publish("status_update", {"job_id": "1", "status": "complete"})
+        status_queue = pulsar_exchange._PulsarExchange__queue("status_update")(connection.default_channel)
+        message = status_queue.get()
+
+        handle_message(functools.partial(client_manager.callback_wrapper, attempts.append), message.payload, message)
+
+        assert attempts == []
+        assert list(client_manager.exchange.consume_uuid_store) == []
+        assert drain(pulsar_exchange, connection, "status_update_ack") == []
+        # Requeued for the next consumer.
+        assert [payload["job_id"] for payload in drain(pulsar_exchange, connection, "status_update")] == ["1"]
 
 
 __all__ = ["test_amqp"]

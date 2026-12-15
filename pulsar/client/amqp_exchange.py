@@ -1,4 +1,5 @@
 import copy
+import functools
 import logging
 import socket
 import threading
@@ -12,17 +13,28 @@ from typing import Optional
 from packaging.version import parse as parse_version
 
 try:
-    import kombu
-    import kombu.exceptions
-    from kombu import pools
+    from kombu import __version__ as kombu_version
+    from kombu.connection import Connection
+    from kombu.entity import (
+        Exchange,
+        Queue,
+    )
+    from kombu.exceptions import OperationalError
+    from kombu.messaging import Consumer
+    from kombu.pools import producers
+    KOMBU_AVAILABLE = True
 except ImportError:
-    kombu = None
+    KOMBU_AVAILABLE = False
 
 try:
-    import amqp
-    import amqp.exceptions
+    from amqp.exceptions import (
+        ConnectionForced,
+        RecoverableChannelError,
+        RecoverableConnectionError,
+    )
+    AMQP_AVAILABLE = True
 except ImportError:
-    amqp = None
+    AMQP_AVAILABLE = False
 
 log = logging.getLogger(__name__)
 
@@ -80,9 +92,9 @@ class PulsarExchange:
     ):
         """
         """
-        if not kombu:
+        if not KOMBU_AVAILABLE:
             raise Exception(KOMBU_UNAVAILABLE)
-        if not amqp:
+        if not AMQP_AVAILABLE:
             raise Exception(AMQP_UNAVAILABLE)
         # conditional imports and type checking prevent us from doing this at the module level.
         self.recoverable_exceptions = (
@@ -92,18 +104,18 @@ class PulsarExchange:
             # Needed as long as py-ampq raises plain OSError:
             # https://github.com/celery/py-amqp/blob/a92dd037712b5b7b1622f4f9d83157d095c90910/amqp/transport.py#L584
             OSError,
-            amqp.exceptions.ConnectionForced,  # e.g. connection closed on rabbitmq sigterm
-            amqp.exceptions.RecoverableConnectionError,  # connection closed
-            amqp.exceptions.RecoverableChannelError,  # publish time out
-            kombu.exceptions.OperationalError,  # ConnectionRefusedError, e.g. when getting a new connection while rabbitmq is down
+            ConnectionForced,  # e.g. connection closed on rabbitmq sigterm
+            RecoverableConnectionError,  # connection closed
+            RecoverableChannelError,  # publish time out
+            OperationalError,  # ConnectionRefusedError, e.g. when getting a new connection while rabbitmq is down
         )
-        self.__kombu_version = parse_version(kombu.__version__)
+        self.__kombu_version = parse_version(kombu_version)
         self.__url = url
         self.__manager_name = manager_name
         self.__amqp_key_prefix = amqp_key_prefix
         self.__connect_ssl = connect_ssl
         self.__durable = bool(durable)
-        self.__exchange = kombu.Exchange(
+        self.__exchange = Exchange(
             DEFAULT_EXCHANGE_NAME, DEFAULT_EXCHANGE_TYPE, durable=self.__durable,
         )
         self.__timeout = timeout
@@ -145,14 +157,12 @@ class PulsarExchange:
         connection_kwargs.setdefault("heartbeat", self.__heartbeat)
         queue = self.__queue(queue_name)
         log.debug("Consuming queue '%s'", queue)
-        callbacks = [self.__ack_callback]
-        if callback is not None:
-            callbacks.append(callback)
+        callbacks = [functools.partial(self.__handle_message, callback)]
         while check:
             heartbeat_thread = None
             try:
                 with self.connection(self.__url, **connection_kwargs) as connection:
-                    with kombu.Consumer(connection, queues=[queue], callbacks=callbacks, accept=['json']):
+                    with Consumer(connection, queues=[queue], callbacks=callbacks, accept=['json']):
                         if self.__heartbeat:
                             heartbeat_thread = self.__start_heartbeat(queue_name, connection)
                         while check and connection.connected:
@@ -167,31 +177,16 @@ class PulsarExchange:
                 raise
         log.info("Done consuming queue %s" % queue_name)
 
-    def __ack_callback(self, body, message):
-        if ACK_UUID_KEY in body:
-            # The consumer of a normal queue has received a message requiring
-            # acknowledgement
-            ack_uuid = body[ACK_UUID_KEY]
-            ack_queue = body[ACK_QUEUE_KEY]
-            response = {ACK_UUID_RESPONSE_KEY: ack_uuid}
-            log.debug('Acknowledging UUID %s on queue %s', ack_uuid, ack_queue)
-            self.publish(ack_queue, response)
-            if self.consume_uuid_store is None:
-                log.warning('Received an ack request (UUID: %s, response queue: '
-                            '%s) but ack UUID persistence is not enabled, check '
-                            'your config', ack_uuid, ack_queue)
-            elif ack_uuid not in self.consume_uuid_store:
-                # This message has not been seen before, store the uuid so it
-                # is not operated on more than once
-                self.consume_uuid_store[ack_uuid] = time()
-            else:
-                # This message has been seen before, prevent downstream
-                # callbacks from processing normally by acknowledging it here,
-                # still send the ack reply
-                log.warning('Message with UUID %s on queue %s has already '
-                            'been performed, skipping callback', ack_uuid, ack_queue)
-                message.ack()
-        elif ACK_UUID_RESPONSE_KEY in body:
+    def __handle_message(self, callback, body, message):
+        """Pass a consumed message to ``callback``, acknowledging it to its publisher only if that succeeds.
+
+        A message that requests acknowledgement stays in its publisher's store until the
+        acknowledgement arrives, and the publisher republishes it until then. Acknowledging only
+        after ``callback`` returns therefore makes a message whose callback raised, say because
+        the consumer's database was unreachable, come back instead of being lost. ``callback``
+        acknowledges the message to the broker itself, as before.
+        """
+        if ACK_UUID_RESPONSE_KEY in body:
             # The consumer of an ack queue has received an ack, remove it from the store
             ack_uuid = body[ACK_UUID_RESPONSE_KEY]
             log.debug('Got acknowledgement for UUID %s, will remove from store', ack_uuid)
@@ -201,6 +196,59 @@ class PulsarExchange:
             except KeyError:
                 log.warning('Cannot remove UUID %s from store, already removed', ack_uuid)
             message.ack()
+            return
+        if ACK_UUID_KEY not in body:
+            if callback is not None and not self.__call(callback, body, message):
+                log.warning('Message on queue %s was not handled and will not be published '
+                            'again, enable acknowledgements to retry such messages',
+                            message.delivery_info.get('routing_key'))
+            return
+        ack_uuid = body[ACK_UUID_KEY]
+        ack_queue = body[ACK_QUEUE_KEY]
+        if self.consume_uuid_store is None:
+            log.warning('Received an ack request (UUID: %s, response queue: '
+                        '%s) but ack UUID persistence is not enabled, check '
+                        'your config', ack_uuid, ack_queue)
+        elif ack_uuid in self.consume_uuid_store:
+            # This message has been handled before, or is being handled by a
+            # consumer sharing the store: acknowledge it without passing it on.
+            log.warning('Message with UUID %s on queue %s has already '
+                        'been performed, skipping callback', ack_uuid, ack_queue)
+            self.__acknowledge(ack_uuid, ack_queue)
+            message.ack()
+            return
+        else:
+            # Recorded before the callback runs, so that a republished copy
+            # reaching another consumer meanwhile is not handled twice.
+            self.consume_uuid_store[ack_uuid] = time()
+        if callback is not None and not self.__call(callback, body, message):
+            log.warning('Message with UUID %s on queue %s was not handled, not '
+                        'acknowledging it so that it is published again', ack_uuid, ack_queue)
+            if self.consume_uuid_store is not None:
+                try:
+                    del self.consume_uuid_store[ack_uuid]
+                except KeyError:
+                    pass
+            return
+        self.__acknowledge(ack_uuid, ack_queue)
+
+    @staticmethod
+    def __call(callback, body, message):
+        """Run ``callback``, returning whether it succeeded; ack a failed message to the broker if it did not."""
+        try:
+            callback(body, message)
+            return True
+        except Exception as exc:
+            # The callback logs its own traceback.
+            log.warning('Failed to handle message: %r', exc)
+            if not message.acknowledged:
+                # Redelivering it right away would most likely fail again.
+                message.ack()
+            return False
+
+    def __acknowledge(self, ack_uuid, ack_queue):
+        log.debug('Acknowledging UUID %s on queue %s', ack_uuid, ack_queue)
+        self.publish(ack_queue, {ACK_UUID_RESPONSE_KEY: ack_uuid})
 
     def __handle_io_error(self, exc: BaseException, heartbeat_thread: Optional[threading.Thread] = None):
         # In testing, errno is None
@@ -243,7 +291,7 @@ class PulsarExchange:
             payload[ACK_SUBMIT_QUEUE_KEY] = name
             self.publish_uuid_store[ack_uuid] = payload
             log.debug('Requesting acknowledgement of UUID %s on queue %s', ack_uuid, ack_queue)
-        with self.connection(self.__url) as connection, pools.producers[connection].acquire(block=True) as producer:
+        with self.connection(self.__url) as connection, producers[connection].acquire(block=True) as producer:
             log.debug("%sHave producer for publishing to key %s", publish_log_prefix, key)
             publish_kwds = self.__prepare_publish_kwds(publish_log_prefix)
             producer.publish(
@@ -262,33 +310,54 @@ class PulsarExchange:
         try:
             while True:
                 sleep(DEFAULT_ACK_MANAGER_SLEEP)
-                with self.publish_ack_lock:
-                    for unack_uuid in self.publish_uuid_store:
-                        if self.publish_uuid_store.get_time(unack_uuid) < time() - self.__republish_time:
-                            payload = self.__get_payload(unack_uuid, failed)
-                            if payload is None:
-                                continue
-                            payload[ACK_FORCE_NOACK_KEY] = True
-                            resubmit_queue = payload[ACK_SUBMIT_QUEUE_KEY]
-                            log.debug('UUID %s has not been acknowledged, '
-                                      'republishing original message on queue %s',
-                                      unack_uuid, resubmit_queue)
-                            try:
-                                self.publish(resubmit_queue, payload)
-                                self.publish_uuid_store.set_time(unack_uuid)
-                            except self.recoverable_exceptions as e:
-                                self.__handle_io_error(e)
-                                continue
+                self.republish_unacknowledged(failed)
         except Exception:
             log.exception("Problem with acknowledgement manager, leaving ack_manager method in problematic state!")
             raise
         log.debug('Acknowledgement manager thread exiting')
+
+    def republish_unacknowledged(self, failed):
+        """Republish the messages whose acknowledgement is overdue.
+
+        ``publish_ack_lock`` only serializes the threads of this process. The
+        publish store is a directory shared by every process that publishes to
+        and consumes the acknowledgement queues of this manager (e.g. all Galaxy
+        job handlers), so any of them can remove a UUID while it is examined
+        here. A UUID that is gone has been acknowledged and is skipped.
+        """
+        with self.publish_ack_lock:
+            for unack_uuid in self.publish_uuid_store:
+                try:
+                    last_published = self.publish_uuid_store.get_time(unack_uuid)
+                except KeyError:
+                    self.__acknowledged_by_other_process(unack_uuid, failed)
+                    continue
+                if last_published < time() - self.__republish_time:
+                    payload = self.__get_payload(unack_uuid, failed)
+                    if payload is None:
+                        continue
+                    payload[ACK_FORCE_NOACK_KEY] = True
+                    resubmit_queue = payload[ACK_SUBMIT_QUEUE_KEY]
+                    log.debug('UUID %s has not been acknowledged, '
+                              'republishing original message on queue %s',
+                              unack_uuid, resubmit_queue)
+                    try:
+                        self.publish(resubmit_queue, payload)
+                        try:
+                            self.publish_uuid_store.set_time(unack_uuid)
+                        except KeyError:
+                            self.__acknowledged_by_other_process(unack_uuid, failed)
+                    except self.recoverable_exceptions as e:
+                        self.__handle_io_error(e)
+                        continue
 
     def __get_payload(self, uuid, failed):
         """Retry reading a message from the publish_uuid_store once, delete on the second failure."""
         # Caller should have the publish_uuid_store lock
         try:
             return self.publish_uuid_store[uuid]
+        except KeyError:
+            self.__acknowledged_by_other_process(uuid, failed)
         except Exception as exc:
             msg = "Failed to load payload from publish store for UUID %s, %s: %s"
             if uuid in failed:
@@ -298,6 +367,10 @@ class PulsarExchange:
                 log.error(msg, uuid, "will try agan", str(exc))
                 failed.add(uuid)
         return None
+
+    def __acknowledged_by_other_process(self, uuid, failed):
+        log.debug('UUID %s was acknowledged through another process sharing the publish store', uuid)
+        failed.discard(uuid)
 
     def __discard_publish_uuid(self, uuid, failed):
         try:
@@ -316,7 +389,7 @@ class PulsarExchange:
         else:
             publish_kwds = dict(self.__publish_kwds)
         if self.__kombu_version < MINIMUM_KOMBU_VERSION_PUBLISH_TIMEOUT:
-            log.warning(f"kombu version {kombu.__version__} does not support timeout argument to publish. Consider updating to 5.2.0 or newer")
+            log.warning(f"kombu version {kombu_version} does not support timeout argument to publish. Consider updating to 5.2.0 or newer")
             publish_kwds.pop("timeout", None)
         if self.__durable and "delivery_mode" not in publish_kwds:
             publish_kwds["delivery_mode"] = 2
@@ -331,11 +404,11 @@ class PulsarExchange:
     def connection(self, connection_string, **kwargs):
         if "ssl" not in kwargs:
             kwargs["ssl"] = self.__connect_ssl
-        return kombu.Connection(connection_string, **kwargs)
+        return Connection(connection_string, **kwargs)
 
     def __queue(self, name):
         queue_name = self.__queue_name(name)
-        queue = kombu.Queue(
+        queue = Queue(
             queue_name,
             self.__exchange,
             routing_key=queue_name,

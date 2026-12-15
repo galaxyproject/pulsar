@@ -1,5 +1,9 @@
 import contextlib
+import logging
 import os
+import socket
+import threading
+import traceback
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest import mock
@@ -26,12 +30,17 @@ from pulsar.client.transport.requests import (
     post_file as requests_post_file,
 )
 from pulsar.client.transport.standard import UrllibTransport
-from pulsar.client.transport.transient import is_transient_http_error
+from pulsar.client.transport.transient import (
+    http_status_code,
+    is_transient_http_error,
+)
 from pulsar.client.transport.tus import find_tus_endpoint
 from pulsar.managers.util.retry import RetryActionExecutor
 from .test_utils import (
     files_server,
+    put_file_implementations,
     server_for_test_app,
+    silent_server,
     skip_unless_module,
     temp_directory,
 )
@@ -190,6 +199,36 @@ def test_get_size_follows_redirect():
             assert curl_transport.get_size(redirector.application_url) == len(" Test123 ")
 
 
+class _StallingHeadApp:
+    """WSGI app that holds every HEAD request open without answering until
+    ``release`` is set, like a proxy that accepted the connection and hung."""
+
+    def __init__(self):
+        self.release = threading.Event()
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            self.release.wait(10)
+        start_response("200 OK", [("Content-Length", "9")])
+        return [b" Test123 "]
+
+
+def test_curl_get_file_times_out_sizing_a_partial_download(tmp_path):
+    """Resuming a partial download starts with a HEAD request. A HEAD that never
+    gets an answer has to time out and be retried, not block the staging action."""
+    app = _StallingHeadApp()
+    output = tmp_path / "out"
+    output.write_bytes(b" Tes")  # partial download left by an earlier attempt
+    with server_for_test_app(TestApp(app)) as server:
+        try:
+            with mock.patch.object(curl_transport, "GET_SIZE_TIMEOUT", 0.5):
+                with pytest.raises(requests_module.Timeout) as exc_info:
+                    curl_transport.get_file(server.application_url, str(output))
+        finally:
+            app.release.set()
+    assert is_transient_http_error(exc_info.value)
+
+
 @skip_unless_module("pycurl")
 def test_curl_get_file_resume_against_server_ignoring_range():
     """A server that ignores Range answers a resumed request with the whole
@@ -242,6 +281,204 @@ def test_curl_get_file_restarts_when_server_refuses_the_resume_range(tmp_path):
         output.write_bytes(b" Tes")
         get_file(server.application_url, str(output))
         assert output.read_bytes() == b" Test123 "
+
+
+class _RangeServingApp:
+    """WSGI app serving ``contents`` that answers HEAD and honours Range, like
+    an object store a staging URL redirects to."""
+
+    def __init__(self, contents):
+        self.contents = contents
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            start_response("200 OK", [("Content-Length", str(len(self.contents)))])
+            return [b""]
+        range_header = environ.get("HTTP_RANGE")
+        if range_header:
+            start = int(range_header[len("bytes="):].rstrip("-"))
+            body = self.contents[start:]
+            start_response("206 Partial Content", [
+                ("Content-Length", str(len(body))),
+                ("Content-Range", f"bytes {start}-{len(self.contents) - 1}/{len(self.contents)}"),
+            ])
+            return [body]
+        start_response("200 OK", [("Content-Length", str(len(self.contents)))])
+        return [self.contents]
+
+
+@skip_unless_module("pycurl")
+def test_curl_get_file_retry_after_error_response_keeps_error_body_out(tmp_path):
+    contents = b"line 1\nline 2\nline 3\n" * 10
+    flaky = _FlakyApp(_RangeServingApp(contents), fail_count=1)
+    with server_for_test_app(TestApp(flaky)) as server:
+        output = tmp_path / "out"
+        executor = RetryActionExecutor(max_retries=1, interval_start=0.01, interval_step=0.01, interval_max=0.05)
+        executor.execute(lambda: get_file(server.application_url, str(output)), "curl-transient-test")
+        assert output.read_bytes() == contents
+
+
+# The credentials Galaxy puts in the queries of the URLs it gives Pulsar: its job key, the
+# signatures of its staging URLs, and those of presigned object store URLs.
+CREDENTIALS = ("jobkeysecret", "stagingsignature", "presignedsignature")
+CREDENTIALS_QUERY = "?path=/data/input.dat&job_key=jobkeysecret&sig=stagingsignature&X-Amz-Signature=presignedsignature"
+
+
+def _assert_names_the_url_but_not_its_query(text, url):
+    assert url in text
+    for credential in CREDENTIALS:
+        assert credential not in text
+    assert "path=/data/input.dat" not in text
+
+
+def _shown(raised):
+    """The raised error as a log line with its traceback shows it, the errors it was raised from included."""
+    return "".join(traceback.format_exception(raised.type, raised.value, raised.tb))
+
+
+def _url_nothing_listens_on():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return "http://127.0.0.1:%d/api/jobs/1/files" % s.getsockname()[1]
+
+
+class _HeadRefusingApp:
+    """WSGI app serving ``contents`` that refuses HEAD, so a partial download cannot be sized."""
+
+    def __init__(self, contents):
+        self.contents = contents
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            start_response("403 Forbidden", [("Content-Length", "0")])
+            return [b""]
+        start_response("200 OK", [("Content-Length", str(len(self.contents)))])
+        return [self.contents]
+
+
+class _NoContentLengthHeadApp(_HeadRefusingApp):
+    """WSGI app serving ``contents`` whose HEAD response has no Content-Length, so a partial download cannot be sized."""
+
+    def __call__(self, environ, start_response):
+        if environ["REQUEST_METHOD"] == "HEAD":
+            start_response("200 OK", [])
+            # Not a list, which waitress would give a Content-Length.
+            return iter([b""])
+        return super().__call__(environ, start_response)
+
+
+@skip_unless_module("pycurl")
+@pytest.mark.parametrize(
+    "app",
+    [
+        # Logs the URL as the transfer resumes, and again as it restarts.
+        _RangeRefusingApp(b" Test123 ", reported_size=100),
+        _HeadRefusingApp(b" Test123 "),
+        _NoContentLengthHeadApp(b" Test123 "),
+    ],
+    ids=["resume-refused", "head-refused", "head-without-content-length"],
+)
+def test_curl_logs_name_the_url_but_not_its_query(tmp_path, caplog, app):
+    # A resubmitted job's URLs still work: a log line holding one would let its reader fetch the job's files.
+    with server_for_test_app(TestApp(app)) as server:
+        output = tmp_path / "out"
+        output.write_bytes(b" Tes")
+        with caplog.at_level(logging.INFO, logger=curl_transport.__name__):
+            get_file(server.application_url + CREDENTIALS_QUERY, str(output))
+    assert output.read_bytes() == b" Test123 "
+    assert caplog.records
+    for record in caplog.records:
+        _assert_names_the_url_but_not_its_query(record.getMessage(), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_get_file_error_names_the_url_but_not_its_query(tmp_path):
+    with files_server() as (server, directory):
+        with pytest.raises(PulsarClientTransportError) as raised:
+            get_file(server.application_url + CREDENTIALS_QUERY, str(tmp_path / "out"))
+    _assert_names_the_url_but_not_its_query(str(raised.value), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_post_file_error_names_the_url_but_not_its_query(tmp_path):
+    local_file = tmp_path / "local"
+    local_file.write_bytes(b"output")
+    with files_server() as (server, directory):
+        with pytest.raises(PulsarClientTransportError) as raised:
+            post_file(server.application_url + CREDENTIALS_QUERY, str(local_file))
+    _assert_names_the_url_but_not_its_query(str(raised.value), server.application_url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_post_file_of_a_missing_file_names_the_url_but_not_its_query(tmp_path):
+    url = "http://galaxy.example/api/jobs/1/files"
+    with pytest.raises(FileNotFoundError) as raised:
+        post_file(url + CREDENTIALS_QUERY, str(tmp_path / "missing"))
+    _assert_names_the_url_but_not_its_query(str(raised.value), url)
+
+
+@skip_unless_module("pycurl")
+def test_curl_get_file_retry_connection_error_names_the_url_but_not_its_query(tmp_path):
+    # A failed attempt leaves its output file behind, so the retry first sizes it with a HEAD
+    # request, whose error requests raises.
+    output = tmp_path / "out"
+    output.write_bytes(b"")
+    url = _url_nothing_listens_on()
+    with pytest.raises(requests_module.ConnectionError) as raised:
+        get_file(url + CREDENTIALS_QUERY, str(output))
+    # Still retried.
+    assert is_transient_http_error(raised.value)
+    # requests names the URL's path, and its query, but not its host.
+    _assert_names_the_url_but_not_its_query(_shown(raised), "/api/jobs/1/files")
+
+
+@pytest.mark.parametrize("transfer", ["get", "post"])
+def test_requests_http_error_names_the_url_but_not_its_query(tmp_path, transfer):
+    local_file = tmp_path / "local"
+    local_file.write_bytes(b"output")
+    with files_server() as (server, directory):
+        url = server.application_url + CREDENTIALS_QUERY
+        with pytest.raises(requests_module.HTTPError) as raised:
+            if transfer == "get":
+                requests_get_file(url, str(tmp_path / "out"))
+            else:
+                requests_post_file(url, str(local_file))
+    # Still classified by its status code.
+    assert raised.value.response.status_code == 500
+    _assert_names_the_url_but_not_its_query(_shown(raised), server.application_url)
+
+
+@pytest.mark.parametrize("fragment", ["", "#fragment"], ids=["plain", "with-fragment"])
+def test_requests_connection_error_names_the_url_but_not_its_query(tmp_path, fragment):
+    # requests sends no fragment, so its error shows the query without one.
+    url = _url_nothing_listens_on()
+    with pytest.raises(requests_module.ConnectionError) as raised:
+        requests_get_file(url + CREDENTIALS_QUERY + fragment, str(tmp_path / "out"))
+    assert is_transient_http_error(raised.value)
+    _assert_names_the_url_but_not_its_query(_shown(raised), "/api/jobs/1/files")
+
+
+class _SigningRedirectApp:
+    """WSGI app that redirects to its URL with a signature added to the query, then refuses that."""
+
+    def __call__(self, environ, start_response):
+        query = environ["QUERY_STRING"]
+        if "X-Amz-Signature" in query:
+            start_response("403 Forbidden", [("Content-Length", "0")])
+        else:
+            start_response("302 Found", [("Location", f"/?{query}&X-Amz-Signature=presignedsignature"), ("Content-Length", "0")])
+        return [b""]
+
+
+def test_requests_error_after_redirect_to_a_longer_query_names_neither_query(tmp_path):
+    # The query redirected to starts with the one asked for: removing the shorter one first
+    # would leave the signature behind.
+    query = "?path=/data/input.dat&job_key=jobkeysecret"
+    with server_for_test_app(TestApp(_SigningRedirectApp())) as server:
+        with pytest.raises(requests_module.HTTPError) as raised:
+            requests_get_file(server.application_url + query, str(tmp_path / "out"))
+    assert raised.value.response.status_code == 403
+    _assert_names_the_url_but_not_its_query(_shown(raised), server.application_url)
 
 
 def test_urllib_status_code():
@@ -509,3 +746,177 @@ def test_post_file_missing_file_raises_file_not_found():
     stays recoverable, so a bare Exception here is not interchangeable."""
     with pytest.raises(FileNotFoundError):
         curl_transport.post_file("http://galaxy.test/api/jobs/1/files", "/does/not/exist")
+
+
+class _RecordingPutApp:
+    """Receives PUTs as an object store does, answering with an ETag."""
+
+    def __init__(self, status="200 OK"):
+        self.status = status
+        self.requests = []
+
+    def __call__(self, environ, start_response):
+        length = environ.get("CONTENT_LENGTH")
+        body = environ["wsgi.input"].read(int(length)) if length else b""
+        self.requests.append({
+            "method": environ["REQUEST_METHOD"],
+            "content_length": length,
+            "transfer_encoding": environ.get("HTTP_TRANSFER_ENCODING"),
+            "custom": environ.get("HTTP_X_AMZ_META_TEST"),
+            "body": body,
+        })
+        start_response(self.status, [("Content-Type", "text/plain"), ("Content-Length", "0"), ("ETag", '"abc123"')])
+        return [b""]
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_sends_the_file_with_its_length_and_headers(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    app = _RecordingPutApp()
+    with server_for_test_app(TestApp(app)) as server:
+        response_headers = put_file(server.application_url, str(source), headers={"x-amz-meta-test": "yes"})
+    (request,) = app.requests
+    assert request["method"] == "PUT"
+    assert request["body"] == b"0123456789"
+    assert request["content_length"] == "10"
+    assert request["transfer_encoding"] is None
+    assert request["custom"] == "yes"
+    assert response_headers["etag"] == '"abc123"'
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_sends_a_byte_range(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    app = _RecordingPutApp()
+    with server_for_test_app(TestApp(app)) as server:
+        put_file(server.application_url, str(source), offset=3, size=4)
+    (request,) = app.requests
+    assert request["body"] == b"3456"
+    assert request["content_length"] == "4"
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_sends_an_empty_file(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"")
+    app = _RecordingPutApp()
+    with server_for_test_app(TestApp(app)) as server:
+        put_file(server.application_url, str(source))
+    (request,) = app.requests
+    assert request["body"] == b""
+    assert request["content_length"] == "0"
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_raises_with_the_status_of_a_refused_upload(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    app = _RecordingPutApp(status="403 Forbidden")
+    with server_for_test_app(TestApp(app)) as server:
+        with pytest.raises(Exception) as exc_info:
+            put_file(server.application_url, str(source))
+    assert http_status_code(exc_info.value) == 403
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_missing_file_raises_file_not_found(put_file):
+    with pytest.raises(FileNotFoundError):
+        put_file("http://galaxy.test/objects/1", "/does/not/exist")
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_times_out_when_the_server_stalls(tmp_path, put_file):
+    """A server that accepts the upload and never answers must not block postprocessing forever."""
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    with silent_server() as url:
+        with mock.patch.object(requests_transport, "PUT_STALL_TIMEOUT", 1):
+            with pytest.raises(Exception) as exc_info:
+                put_file(url, str(source))
+    assert is_transient_http_error(exc_info.value)
+
+
+class _RedirectingApp:
+    """Redirects the first request to a page that answers 200, as a login proxy might."""
+
+    def __init__(self, status):
+        self.status = status
+        self.requests = []
+
+    def __call__(self, environ, start_response):
+        length = environ.get("CONTENT_LENGTH")
+        environ["wsgi.input"].read(int(length)) if length else b""
+        self.requests.append((environ["REQUEST_METHOD"], environ["PATH_INFO"]))
+        if environ["PATH_INFO"] == "/login":
+            start_response("200 OK", [("Content-Length", "0")])
+        else:
+            start_response(self.status, [("Location", "/login"), ("Content-Length", "0")])
+        return [b""]
+
+
+@pytest.mark.parametrize("status", ["302 Found", "307 Temporary Redirect"])
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_fails_on_a_redirect(tmp_path, put_file, status):
+    # Following it would send no body (or hang), and a 2xx after it would pass for a finished upload.
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    app = _RedirectingApp(status)
+    with server_for_test_app(TestApp(app)) as server:
+        with pytest.raises(Exception) as exc_info:
+            put_file(f"{server.application_url}/upload", str(source))
+    assert http_status_code(exc_info.value) == int(status.split()[0])
+    assert app.requests == [("PUT", "/upload")]
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_refuses_a_non_http_url(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    destination = tmp_path / "written_by_put_file"
+    with pytest.raises(Exception):
+        put_file(destination.as_uri(), str(source))
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_sends_a_header_with_an_empty_value(tmp_path, put_file):
+    # A signed upload fails if a header it signed, even an empty one, is missing.
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    app = _RecordingPutApp()
+    with server_for_test_app(TestApp(app)) as server:
+        put_file(server.application_url, str(source), headers={"x-amz-meta-test": ""})
+    (request,) = app.requests
+    assert request["custom"] == ""
+
+
+@pytest.mark.parametrize(
+    "app",
+    [lambda: _RecordingPutApp(status="403 Forbidden"), lambda: _RedirectingApp("307 Temporary Redirect")],
+    ids=["refused", "redirected"],
+)
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_error_names_the_url_but_not_its_query(tmp_path, put_file, app):
+    # A presigned upload URL's query is its signature.
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    with server_for_test_app(TestApp(app())) as server:
+        with pytest.raises(Exception) as raised:
+            put_file(f"{server.application_url}/upload{CREDENTIALS_QUERY}", str(source))
+    # Still classified by its status code.
+    assert http_status_code(raised.value) in (403, 307)
+    _assert_names_the_url_but_not_its_query(_shown(raised), f"{server.application_url}/upload")
+
+
+@pytest.mark.parametrize("put_file", put_file_implementations())
+def test_put_file_connection_error_leaves_out_the_urls_query(tmp_path, put_file):
+    source = tmp_path / "source"
+    source.write_bytes(b"x")
+    with pytest.raises(Exception) as raised:
+        put_file(_url_nothing_listens_on() + CREDENTIALS_QUERY, str(source))
+    # Still retried.
+    assert is_transient_http_error(raised.value)
+    for credential in CREDENTIALS:
+        assert credential not in _shown(raised)

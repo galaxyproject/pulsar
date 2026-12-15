@@ -1,21 +1,50 @@
 import os
+import stat
+import time
 from collections import deque
+from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest import mock
+from urllib.parse import urlencode
 
 import pytest
 import requests
 from galaxy.tool_util.deps.dependencies import DependenciesDescription
 from galaxy.tool_util.deps.requirements import ToolRequirement
 
+from pulsar.client import (
+    client as client_module,
+    util as client_util,
+)
+from pulsar.client.client import JobClient
 from pulsar.client.exceptions import PulsarClientTransportError
-from pulsar.client.staging.down import ResultsCollector
+from pulsar.client.manager import build_client_manager
+from pulsar.client.staging.down import (
+    finish_job,
+    ResultsCollector,
+)
+from pulsar.client.staging.inputs import (
+    CLIENT_INPUT_PATH_TYPES,
+    ClientInput,
+    ClientInputs,
+)
 from pulsar.client.staging.models import (
     ClientJobDescription,
     ClientOutputs,
+    PulsarOutputs,
 )
 from pulsar.client.staging.up import submit_job
+from pulsar.client.test.check import MockTool
 from pulsar.client.test.test_common import write_config
-from .test_utils import TempDirectoryTestCase
+from pulsar.managers.base import JobDirectory
+from pulsar.managers.staging.pre import preprocess
+from .test_utils import (
+    files_server,
+    server_for_test_app,
+    TempDirectoryTestCase,
+    test_pulsar_app,
+    wait_for,
+)
 
 TEST_REQUIREMENT_1 = ToolRequirement("test1", "1.0")
 TEST_REQUIREMENT_2 = ToolRequirement("test2", "1.0")
@@ -61,6 +90,17 @@ class TestStager(TempDirectoryTestCase):
         self.input2 = os.path.join(files_directory, "dataset_2.dat")
         open(self.input2, "wb").write(b"6789")
         return [self.input1, self.input2]
+
+    def test_launch_carries_the_output_targets_url_galaxy_issued(self):
+        self.client_job_description.output_targets_url = "https://galaxy.example/api/jobs/1/staging/output_targets?sig=x"
+        self._submit()
+        assert self.client.launched_remote_staging["output_targets_url"] == (
+            "https://galaxy.example/api/jobs/1/staging/output_targets?sig=x"
+        )
+
+    def test_launch_carries_no_output_targets_url_by_default(self):
+        self._submit()
+        assert "output_targets_url" not in self.client.launched_remote_staging
 
     def test_tool_file_rewrite(self):
         self.client_job_description.rewrite_paths = True
@@ -142,6 +182,159 @@ class TestStager(TempDirectoryTestCase):
         self._submit()
         self._assert_inputs_uploaded()
 
+    def test_input_with_url_is_staged_from_the_url_without_a_local_file(self):
+        # Galaxy need not pull an input into its cache when it hands out a URL for it.
+        self.client.default_file_action = "remote_transfer"
+        self.job_config["job_directory"] = "/pulsar/staging/1"
+        never_pulled = os.path.join(self.temp_directory, "files", "dataset_3.dat")
+        url = "https://galaxy.test/api/jobs/1/staging/inputs/dataset/3?exp=1&sig=abc"
+        self.client_job_description.client_inputs = ClientInputs(
+            [ClientInput(never_pulled, CLIENT_INPUT_PATH_TYPES.INPUT_PATH, url=url)]
+        )
+        self._submit()
+        staged_inputs = [
+            (staged["name"], staged["action"]["url"])
+            for staged in self.client.launched_remote_staging["setup"]
+            if staged["type"] == "input"
+        ]
+        assert staged_inputs == [("dataset_3.dat", url)]
+
+    def test_input_with_url_staged_by_a_local_action_must_exist(self):
+        # Only remote transfers fetch from the URL: other actions read the path.
+        self._assert_url_input_needs_its_path("transfer")
+
+    def test_input_with_url_staged_by_a_remote_copy_must_exist(self):
+        self._assert_url_input_needs_its_path("remote_copy")
+
+    def _assert_url_input_needs_its_path(self, file_action):
+        self.client.default_file_action = file_action
+        self.job_config["job_directory"] = "/pulsar/staging/1"
+        never_pulled = os.path.join(self.temp_directory, "files", "dataset_3.dat")
+        url = "https://galaxy.test/api/jobs/1/staging/inputs/dataset/3?exp=1&sig=abc"
+        self.client_job_description.client_inputs = ClientInputs(
+            [ClientInput(never_pulled, CLIENT_INPUT_PATH_TYPES.INPUT_PATH, url=url)]
+        )
+        with pytest.raises(Exception, match="non-existent file"):
+            self._submit()
+
+    def test_empty_extra_files_manifest_stages_nothing_without_a_local_directory(self):
+        self.client.default_file_action = "remote_transfer"
+        self.job_config["job_directory"] = "/pulsar/staging/1"
+        never_pulled = os.path.join(self.temp_directory, "files", "dataset_3_files")
+        self.client_job_description.client_inputs = ClientInputs(
+            [ClientInput(never_pulled, CLIENT_INPUT_PATH_TYPES.INPUT_EXTRA_FILES_PATH, extra_files={})]
+        )
+        self._submit()
+        staged = self.client.launched_remote_staging.get("setup", [])
+        assert [action for action in staged if action["type"] == "input"] == []
+
+    def test_extra_files_manifest_staged_by_an_action_that_reads_its_path_must_exist(self):
+        self.client.default_file_action = "transfer"
+        never_pulled = os.path.join(self.temp_directory, "files", "dataset_3_files")
+        manifest = {"index.html": "https://galaxy.test/staging/extra/3/index.html?sig=b"}
+        self.client_job_description.client_inputs = ClientInputs(
+            [ClientInput(never_pulled, CLIENT_INPUT_PATH_TYPES.INPUT_EXTRA_FILES_PATH, extra_files=manifest)]
+        )
+        with pytest.raises(Exception, match="non-existent file"):
+            self._submit()
+
+    def test_extra_files_manifest_is_staged_from_urls_without_a_local_directory(self):
+        # Galaxy lists a composite input's extra files from the object store and
+        # hands out one URL per file, so the directory need not exist locally.
+        self.client.default_file_action = "remote_transfer"
+        self.job_config["job_directory"] = "/pulsar/staging/1"
+        self.job_config["system_properties"]["separator"] = "/"
+        never_pulled = os.path.join(self.temp_directory, "files", "dataset_3_files")
+        manifest = {
+            "moo/cow.txt": "https://galaxy.test/staging/extra/3/moo/cow.txt?sig=a",
+            "index.html": "https://galaxy.test/staging/extra/3/index.html?sig=b",
+        }
+        self.client_job_description.client_inputs = ClientInputs(
+            [ClientInput(never_pulled, CLIENT_INPUT_PATH_TYPES.INPUT_EXTRA_FILES_PATH, extra_files=manifest)]
+        )
+        self._submit()
+        staged_inputs = {
+            staged["name"]: staged["action"]["url"]
+            for staged in self.client.launched_remote_staging["setup"]
+            if staged["type"] == "input"
+        }
+        assert staged_inputs == {
+            "dataset_3_files/moo/cow.txt": manifest["moo/cow.txt"],
+            "dataset_3_files/index.html": manifest["index.html"],
+        }
+
+    def test_extra_files_manifest_naming_a_file_outside_its_directory_is_refused(self):
+        # "../dataset_4.dat" would otherwise be staged over the job's dataset_4.dat input.
+        self.client.default_file_action = "remote_transfer"
+        self.job_config["job_directory"] = "/pulsar/staging/1"
+        self.job_config["system_properties"]["separator"] = "/"
+        never_pulled = os.path.join(self.temp_directory, "files", "dataset_3_files")
+        for name in ["../dataset_4.dat", "moo/../../dataset_4.dat", "/etc/passwd"]:
+            manifest = {name: "https://galaxy.test/staging/extra/3/x?sig=c"}
+            self.client_job_description.client_inputs = ClientInputs(
+                [ClientInput(never_pulled, CLIENT_INPUT_PATH_TYPES.INPUT_EXTRA_FILES_PATH, extra_files=manifest)]
+            )
+            with pytest.raises(Exception, match="names a file outside it"):
+                self._submit()
+
+    def test_url_inputs_are_fetched_into_the_job_directory_by_pulsar(self):
+        # The client describes the inputs and Pulsar's preprocessing fetches each one from
+        # its URL; none of them exists at its path on Galaxy.
+        store = os.path.join(self.temp_directory, "object_store")
+        contents = {
+            "dataset": b"dataset",
+            "metadata": b"metadata",
+            "extra/index.html": b"index",
+            "extra/moo/cow.txt": b"cow",
+        }
+        for name, data in contents.items():
+            os.makedirs(os.path.dirname(os.path.join(store, name)), exist_ok=True)
+            open(os.path.join(store, name), "wb").write(data)
+        galaxy_files = os.path.join(self.temp_directory, "files")
+        job_directory = JobDirectory(os.path.join(self.temp_directory, "pulsar_staging"), "1")
+        self.client.default_file_action = "remote_transfer"
+        self.job_config["job_directory"] = job_directory.path
+        self.job_config["system_properties"]["separator"] = "/"
+
+        with files_server(store) as server:
+            def url(name):
+                return "{}?{}".format(server.application_url, urlencode({"path": os.path.join(store, name)}))
+
+            self.client_job_description.client_inputs = ClientInputs([
+                ClientInput(
+                    os.path.join(galaxy_files, "dataset_3.dat"),
+                    CLIENT_INPUT_PATH_TYPES.INPUT_PATH,
+                    url=url("dataset"),
+                ),
+                ClientInput(
+                    os.path.join(galaxy_files, "_metadata_files", "metadata_4.dat"),
+                    CLIENT_INPUT_PATH_TYPES.INPUT_METADATA_PATH,
+                    url=url("metadata"),
+                ),
+                ClientInput(
+                    os.path.join(galaxy_files, "dataset_3_files"),
+                    CLIENT_INPUT_PATH_TYPES.INPUT_EXTRA_FILES_PATH,
+                    extra_files={"index.html": url("extra/index.html"), "moo/cow.txt": url("extra/moo/cow.txt")},
+                ),
+            ])
+            self._submit()
+            preprocess(
+                job_directory,
+                self.client.launched_remote_staging["setup"],
+                SimpleNamespace(execute=lambda action, description: action()),
+                was_cancelled=lambda: False,
+            )
+
+        inputs_directory = job_directory.inputs_directory()
+
+        def staged(*path):
+            return open(os.path.join(inputs_directory, *path), "rb").read()
+
+        assert staged("dataset_3.dat") == b"dataset"
+        assert staged("metadata_metadata_4.dat") == b"metadata"
+        assert staged("dataset_3_files", "index.html") == b"index"
+        assert staged("dataset_3_files", "moo", "cow.txt") == b"cow"
+
     def _assert_inputs_uploaded(self):
         # Expect both files staged
         uploaded_file1 = self.client.put_files[0]
@@ -172,6 +365,8 @@ class MockClient:
             '/pulsar/staging/1/inputs/dataset_2.dat',
         ])
         self.put_files = []
+        self.put_executables = {}
+        self.launched_remote_staging = None
 
     def set_action_map_config(self, config, by_path=True):
         if by_path:
@@ -195,13 +390,106 @@ class MockClient:
         assert dependencies_description.requirements == [TEST_REQUIREMENT_1, TEST_REQUIREMENT_2]
         assert token_endpoint == TEST_TOKEN_ENDPOINT
         assert env == [TEST_ENV_1]
+        self.launched_remote_staging = remote_staging
 
     def expect_command_line(self, expected_command_line):
         self.expected_command_line = expected_command_line
 
-    def put_file(self, path, type, name, contents, action_type='transfer'):
+    def put_file(self, path, type, name, contents, action_type='transfer', executable=False):
         self.put_files.append((path, type, name, contents))
+        self.put_executables[path] = executable
         return {"path": self.put_paths.popleft()}
+
+
+def test_only_executable_tool_files_staged_executable(tmp_path):
+    tool_dir = tmp_path / "tool"
+    tool_dir.mkdir()
+    helper = tool_dir / "helper.sh"
+    helper.write_text("#!/bin/sh\n")
+    helper.chmod(0o755)
+    data = tool_dir / "data.txt"
+    data.write_text("data\n")
+    data.chmod(0o644)
+    executable_input = tmp_path / "input.sh"
+    executable_input.write_text("#!/bin/sh\n")
+    executable_input.chmod(0o755)
+    tool = MockTool(str(tool_dir))
+    client = MockClient(str(tmp_path), tool)
+    client.expect_put_paths(["/pulsar/staging/1/staged"] * 3)
+    client_job_description = ClientJobDescription(
+        tool=tool,
+        command_line=f"{helper} {executable_input} < {data}",
+        input_files=[str(executable_input)],
+        working_directory=str(tmp_path / "working"),
+        dependencies_description=DependenciesDescription(requirements=[TEST_REQUIREMENT_1, TEST_REQUIREMENT_2]),
+        env=[TEST_ENV_1],
+        rewrite_paths=True,
+    )
+    job_config = {
+        "configs_directory": "/pulsar/staging/1/configs",
+        "working_directory": "/pulsar/staging/1/working",
+        "outputs_directory": "/pulsar/staging/1/outputs",
+        "system_properties": {"separator": "/"},
+    }
+    submit_job(client, client_job_description, job_config)
+    assert client.put_executables == {str(helper): True, str(data): False, str(executable_input): False}
+
+
+@pytest.mark.parametrize("file_action, interface", [
+    ("copy", "embedded"),
+    ("transfer", "embedded"),
+    ("transfer", "http"),
+    ("remote_copy", "embedded"),
+    ("hardlink", "embedded"),
+    ("remote_hardlink", "embedded"),
+])
+def test_staged_tool_files_keep_executable_bit(tmp_path, file_action, interface):
+    # Stage the tool directory the way Galaxy's Pulsar runners do with
+    # rewrite_parameters: true.
+    tool_dir = tmp_path / "tool"
+    tool_dir.mkdir()
+    helper = tool_dir / "helper.sh"
+    helper.write_text("#!/bin/sh\necho ran > helper_ran\n")
+    # Group and others can read but not execute, so widening would show.
+    helper.chmod(0o744)
+    data = tool_dir / "data.txt"
+    data.write_text("data\n")
+    data.chmod(0o644)
+    tool = MockTool(str(tool_dir))
+    client_job_description = ClientJobDescription(
+        tool=tool,
+        command_line=f"{helper} < {data}",
+        working_directory=str(tmp_path / "working"),
+        rewrite_paths=True,
+    )
+    with _pulsar_client(interface, {"default_file_action": file_action}) as (client, manager):
+        submit_job(client, client_job_description)
+        job_directory = manager.job_directory("1")
+
+        # remote_copy stages the files in the background, before the command runs.
+        wait_for(client.get_status, "the job to complete", until=lambda status: status == "complete", timeout=30)
+        staged_helper = job_directory.calculate_path("helper.sh", "tool")
+        staged_data = job_directory.calculate_path("data.txt", "tool")
+        assert os.stat(staged_helper).st_mode & stat.S_IXUSR
+        assert not os.stat(staged_data).st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        assert os.path.exists(os.path.join(job_directory.working_directory(), "helper_ran"))
+        # Hardlink actions share the source inode, which must stay untouched.
+        assert stat.S_IMODE(helper.stat().st_mode) == 0o744
+        client.clean()
+
+
+@contextmanager
+def _pulsar_client(interface, destination_params):
+    """Yield a client for job "1" and the Pulsar manager it talks to."""
+    if interface == "embedded":
+        with test_pulsar_app(web=False) as app:
+            client = build_client_manager(pulsar_app=app, cache=False).get_client(destination_params, "1")
+            yield client, app.only_manager
+    else:
+        with test_pulsar_app() as test_app, server_for_test_app(test_app) as server:
+            destination_params = dict(destination_params, url=server.application_url)
+            client = build_client_manager(cache=False).get_client(destination_params, "1")
+            yield client, test_app.app.pulsar_app.only_manager
 
 
 def _results_collector_with_failing_collect(exc):
@@ -220,14 +508,19 @@ def _http_error(status_code):
     return requests.HTTPError(response=response)
 
 
-def test_collect_output_tolerates_403_without_failing_job():
+def test_collect_output_tolerates_403_without_failing_job(caplog):
     """A 403 means Galaxy authoritatively refused the upload (e.g. the output
     dataset was purged mid-job). Even for a normally-fatal output type this
     must not fail the job — _collect_output returns without raising, so the
     exception tracker records no failure."""
     rc = _results_collector_with_failing_collect(_http_error(403))
-    action = SimpleNamespace(url="http://galaxy.test/api/jobs/1/files?path=/x&file_type=output")
+    action = SimpleNamespace(url="http://galaxy.test/api/jobs/1/files?path=/x&file_type=output&job_key=jobkeysecret")
     assert rc._collect_output("output", action, "out1") is False
+    # The warning names where the output was going, but not the job key in its query.
+    warning = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning) == 1
+    assert "http://galaxy.test/api/jobs/1/files" in warning[0]
+    assert "jobkeysecret" not in warning[0]
 
 
 def test_collect_output_reraises_non_403_for_fatal_output_type():
@@ -261,7 +554,9 @@ def test_collect_output_reraises_transport_error_for_workdir_output():
     zero-length outputs. PulsarClientTransportError is not an OSError, so it has
     to be recognized explicitly."""
     rc = _results_collector_with_failing_collect(
-        PulsarClientTransportError(transport_code=500, transport_message="POST failed")
+        PulsarClientTransportError(
+            code=PulsarClientTransportError.NOT_200, transport_code=500, transport_message="POST failed"
+        )
     )
     action = SimpleNamespace(url="http://galaxy.test/api/jobs/1/files?path=/x&file_type=output")
     with pytest.raises(PulsarClientTransportError):
@@ -272,6 +567,159 @@ def test_collect_output_tolerates_403_transport_error_for_workdir_output():
     """The 403 carve-out is keyed on the status code, not the exception class, so
     it applies to a transport error carrying 403 just as it does to a
     requests.HTTPError."""
-    rc = _results_collector_with_failing_collect(PulsarClientTransportError(transport_code=403))
+    rc = _results_collector_with_failing_collect(
+        PulsarClientTransportError(code=PulsarClientTransportError.NOT_200, transport_code=403)
+    )
     action = SimpleNamespace(url="http://galaxy.test/api/jobs/1/files?path=/x&file_type=output")
     assert rc._collect_output("output_workdir", action, "out1") is False
+
+
+
+def _finish_job_with_copied_workdir_output(tmp_path, source_contents, listed=True, **destination_params):
+    """Collect one from_work_dir output with the copy action, as an embedded
+    runner does. ``listed`` says whether Pulsar's working directory listing
+    shows the source. Returns the collection failures and the Galaxy output path."""
+    working_directory = tmp_path / "pulsar" / "working"
+    working_directory.mkdir(parents=True)
+    if source_contents is not None:
+        (working_directory / "out.txt").write_text(source_contents)
+    output_file = tmp_path / "galaxy" / "dataset_1.dat"
+    galaxy_working_directory = tmp_path / "galaxy" / "working"
+    client = JobClient({"default_file_action": "copy", **destination_params}, "1", None)
+    client_outputs = ClientOutputs(
+        working_directory=str(galaxy_working_directory),
+        output_files=[str(output_file)],
+        work_dir_outputs=[(str(galaxy_working_directory / "out.txt"), str(output_file))],
+    )
+    pulsar_outputs = PulsarOutputs(["out.txt"] if listed else [], [], [], [])
+
+    def output_path(name, job_id, path_type):
+        return {"path": str(working_directory / name)}
+
+    with mock.patch.object(client, "_output_path", side_effect=output_path):
+        failures = finish_job(client, "never", True, client_outputs, pulsar_outputs)
+    return failures, output_file
+
+
+def test_collect_workdir_output_retries_until_source_is_visible(tmp_path):
+    """The handler's NFS client may not yet see a file the compute node just
+    wrote. A missing source is retried, so the output is collected rather than
+    left empty."""
+    real_copy = client_module.copy
+    attempts = []
+
+    def copy_visible_on_second_attempt(source, destination):
+        attempts.append(source)
+        if len(attempts) == 1:
+            raise FileNotFoundError(2, "No such file or directory", source)
+        real_copy(source, destination)
+
+    with mock.patch.object(client_module, "copy", side_effect=copy_visible_on_second_attempt), \
+            mock.patch.object(time, "sleep") as sleep:
+        failures, output_file = _finish_job_with_copied_workdir_output(tmp_path, "tool output")
+
+    assert failures == []
+    assert output_file.read_text() == "tool output"
+    assert len(attempts) == 2
+    sleep.assert_called_once_with(client_util.OUTPUT_COLLECTION_RETRY_SLEEP)
+
+
+def test_collect_workdir_output_missing_from_listing_is_still_retried(tmp_path):
+    """The listing Pulsar returns can miss a file NFS has not shown yet. An exact
+    from_work_dir name absent from it is still attempted, and so retried; only a
+    glob needs a match in the listing."""
+    with mock.patch.object(time, "sleep") as sleep:
+        failures, output_file = _finish_job_with_copied_workdir_output(
+            tmp_path, None, listed=False, output_collection_retries="2"
+        )
+
+    assert failures == []
+    assert not output_file.exists()
+    assert sleep.call_count == 2
+
+
+def test_collect_workdir_output_never_visible_is_allowed_failure(tmp_path, caplog):
+    """A from_work_dir output still missing after all retries is a tool failure:
+    it is downgraded to a warning naming the source, not a job failure."""
+    with mock.patch.object(time, "sleep") as sleep:
+        # Galaxy's XML job configuration passes destination params as strings.
+        failures, output_file = _finish_job_with_copied_workdir_output(
+            tmp_path, None, output_collection_retries="2"
+        )
+
+    assert failures == []
+    assert not output_file.exists()
+    assert sleep.call_count == 2
+    warning = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning) == 1
+    assert str(tmp_path / "pulsar" / "working" / "out.txt") in warning[0]
+    assert str(output_file) in warning[0]
+
+
+def test_collect_workdir_output_with_negative_retries_is_still_copied(tmp_path):
+    """A negative output_collection_retries counts as no retries; the output is
+    still copied rather than silently skipped."""
+    with mock.patch.object(time, "sleep") as sleep:
+        failures, output_file = _finish_job_with_copied_workdir_output(
+            tmp_path, "tool output", output_collection_retries="-1"
+        )
+
+    assert failures == []
+    assert output_file.read_text() == "tool output"
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "source, stray_files, write_output, expected",
+    [
+        # No match: the output the tool wrote to its regular path is kept.
+        ("stray.*.txt", 0, True, "written to output\n"),
+        # Exactly one match: it replaces the tool's output.
+        ("stray.*.txt", 1, True, "stray 0\n"),
+        # Several matches: ambiguous, the tool's output is kept.
+        ("stray.*.txt", 2, True, "written to output\n"),
+        # No match and no output written: nothing to collect, no failure.
+        ("stray.*.txt", 0, False, None),
+        # Exact name missing: the tool's output is kept.
+        ("stray.0.txt", 0, True, "written to output\n"),
+        # Exact name present: it replaces the tool's output.
+        ("stray.0.txt", 1, True, "stray 0\n"),
+    ],
+)
+def test_collect_workdir_output_falls_back_to_regular_output(tmp_path, source, stray_files, write_output, expected):
+    """A from_work_dir source is copied over the output only if it is one existing
+    file, as Galaxy's job script does. Otherwise the output the tool wrote
+    itself is collected from the outputs directory."""
+    pulsar_directory = tmp_path / "pulsar"
+    working_directory = pulsar_directory / "working"
+    outputs_directory = pulsar_directory / "outputs"
+    working_directory.mkdir(parents=True)
+    outputs_directory.mkdir()
+    for i in range(stray_files):
+        (working_directory / f"stray.{i}.txt").write_text(f"stray {i}\n")
+    if write_output:
+        (outputs_directory / "dataset_1.dat").write_text("written to output\n")
+    output_file = tmp_path / "galaxy" / "dataset_1.dat"
+    galaxy_working_directory = tmp_path / "galaxy" / "working"
+    client = JobClient({"default_file_action": "copy", "output_collection_retries": "0"}, "1", None)
+    client_outputs = ClientOutputs(
+        working_directory=str(galaxy_working_directory),
+        output_files=[str(output_file)],
+        work_dir_outputs=[(str(galaxy_working_directory / source), str(output_file))],
+    )
+    pulsar_outputs = PulsarOutputs(
+        sorted(os.listdir(working_directory)), sorted(os.listdir(outputs_directory)), [], []
+    )
+
+    def output_path(name, job_id, path_type):
+        directory = outputs_directory if path_type == "output" else working_directory
+        return {"path": str(directory / name)}
+
+    with mock.patch.object(client, "_output_path", side_effect=output_path):
+        failures = finish_job(client, "never", True, client_outputs, pulsar_outputs)
+
+    assert failures == []
+    if expected is None:
+        assert not output_file.exists()
+    else:
+        assert output_file.read_text() == expected

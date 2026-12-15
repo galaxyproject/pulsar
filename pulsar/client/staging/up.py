@@ -6,6 +6,7 @@ from os.path import (
     basename,
     dirname,
     exists,
+    isabs,
     isdir,
     join,
     relpath,
@@ -22,6 +23,7 @@ from typing import (
 from . import COMMAND_VERSION_FILENAME
 from .inputs import CLIENT_INPUT_PATH_TYPES
 from ..action_mapper import (
+    BaseRemoteTransferAction,
     FileActionMapper,
     MessageAction,
     path_type,
@@ -30,6 +32,7 @@ from ..job_directory import RemoteJobDirectory
 from ..util import (
     directory_files,
     ExternalId,
+    is_executable,
     PathHelper,
 )
 
@@ -68,6 +71,8 @@ def submit_job(client, client_job_description: "ClientJobDescription", job_confi
     # Somehow make the following optional.
     remote_staging["action_mapper"] = file_stager.action_mapper.to_dict()
     remote_staging["client_outputs"] = client_job_description.client_outputs.to_dict()
+    if client_job_description.output_targets_url:
+        remote_staging["output_targets_url"] = client_job_description.output_targets_url
     if remote_staging:
         launch_kwds["remote_staging"] = remote_staging
 
@@ -286,6 +291,12 @@ class FileStager:
 
     def __upload_input_extra_files(self, input_action_source):
         if self.__stage_input(input_action_source):
+            extra_files = input_action_source.get("extra_files")
+            if extra_files is not None:
+                self.transfer_tracker.handle_transfer_manifest(
+                    path_type.INPUT, input_action_source["path"], extra_files
+                )
+                return
             # TODO: needs to happen else where if using remote object store staging
             # but we don't have the action type yet.
             self.transfer_tracker.handle_transfer_directory(
@@ -519,10 +530,31 @@ class TransferTracker:
             )
             self.handle_transfer_path(directory_file_path, type, name=remote_name)
 
+    def handle_transfer_manifest(self, type, directory, manifest):
+        """Stage a directory's files from the URLs Galaxy issued for them, without walking it.
+
+        ``directory`` is the directory's path on Galaxy and need not exist here; it names the
+        files on Pulsar as a whole directory transfer would. ``manifest`` maps each file's path
+        relative to the directory to its URL. A path that leaves the directory is refused, so it
+        cannot name another input staged into the same job.
+        """
+        for directory_file_name, url in manifest.items():
+            if isabs(directory_file_name) or ".." in directory_file_name.split("/"):
+                message = "Extra files manifest for [%s] names a file outside it - [%s]" % (directory, directory_file_name)
+                log.warning(message)
+                raise Exception(message)
+            directory_file_path = join(directory, directory_file_name)
+            remote_name = self.path_helper.remote_name(
+                relpath(directory_file_path, dirname(directory))
+            )
+            source = {"path": directory_file_path, "url": url}
+            self.handle_transfer_source(source, type, name=remote_name)
+
     def handle_transfer_source(self, source, type, name=None, contents=None):
         action = self.__action_for_transfer(source, type, contents)
 
         if action.staging_needed:
+            executable = self.__stage_executable(action, source, type, contents)
             local_action = action.staging_action_local
             if local_action:
                 path = source['path']
@@ -532,7 +564,9 @@ class TransferTracker:
                     log.debug(message)
                     return
 
-                response = self.client.put_file(path, type, name=name, contents=contents, action_type=action.action_type)
+                response = self.client.put_file(
+                    path, type, name=name, contents=contents, action_type=action.action_type, executable=executable
+                )
 
                 def get_path():
                     return response['path']
@@ -544,7 +578,7 @@ class TransferTracker:
                     # TODO: consider fetching this from source so an actual input path
                     # isn't needed. At least it isn't used though.
                     name = basename(path)
-                self.__add_remote_staging_input(action, name, type)
+                self.__add_remote_staging_input(action, name, type, executable=executable)
 
                 def get_path():
                     return job_directory.calculate_path(name, type)
@@ -558,12 +592,28 @@ class TransferTracker:
 
         # else: # No action for this file
 
-    def __add_remote_staging_input(self, action, name, type):
+    @staticmethod
+    def __stage_executable(action, source, type, contents):
+        """Whether the staged copy of ``source`` should get execute bits."""
+        path = source.get("path")
+        return bool(
+            type == path_type.TOOL
+            and not contents
+            and not action.shares_source_inode
+            and path is not None
+            and exists(path)
+            and is_executable(path)
+        )
+
+    def __add_remote_staging_input(self, action, name, type, executable=False):
         input_dict = {
             "name": name,
             "type": type,
             "action": action.to_dict(),
         }
+        if executable:
+            # Older servers ignore this key.
+            input_dict["executable"] = True
         self.remote_staging_actions.append(input_dict)
 
     def __action_for_transfer(self, source, type, contents):
@@ -572,12 +622,14 @@ class TransferTracker:
             # just transfer.
             action = MessageAction(contents=contents, client=self.client)
         else:
+            action = self.__action(source, type)
             path = source.get("path")
-            if path is not None and not exists(path):
+            # A remote transfer fetches from the URL Galaxy issued, if any; other actions read the path.
+            fetched_from_url = bool(source.get("url")) and isinstance(action, BaseRemoteTransferAction)
+            if path is not None and not fetched_from_url and not exists(path):
                 message = "__action_for_transfer called on non-existent file - [%s]" % path
                 log.warning(message)
                 raise Exception(message)
-            action = self.__action(source, type)
         return action
 
     def register_rewrite(self, local_path, remote_path, type, force=False):

@@ -67,6 +67,12 @@ update it to set ``DRMAA_LIBRARY_PATH`` to point to the correct
 Here the optional ``native_specification`` is going to depend on the underlying job
 manager.
 
+On Slurm use ``type: queued_slurm`` instead. It takes the same options and is what
+lets Galaxy's job resubmission act on ``memory_limit_reached`` and
+``walltime_reached``: DRMAA only reports that a job failed, so this manager asks
+``scontrol`` (or ``sacct``) why and reports that to Galaxy. The Slurm commands must be
+available to the Pulsar server.
+
 In addition to the default dependencies described in the installation
 documentation, a DRMAA library will need to be installed and the python
 dependency ``drmaa`` will need to be installed as well to use the
@@ -193,6 +199,23 @@ this may be a bit counter-intuitive but is consistent with Kombu_.
     postprocess_action_interval_start: 2
     postprocess_action_interval_step: 2
     postprocess_action_interval_max: 30
+
+These retries are for transfers that fail. An output file that does not exist
+is not retried with them: the tool did not write it, or was killed before it
+could. Pulsar instead checks again ``output_collection_retries`` times (default
+``3``; ``0`` disables the checks), waiting 2 seconds and re-reading the output's
+directory before each check, in case the Pulsar host's NFS client has not yet
+seen a file the compute node just wrote. The checks run once per directory:
+after they have re-read it, a later missing output there fails at once. They
+are skipped when the tool exited with a non-zero code. A ``from_work_dir``
+output that is still missing is treated as a tool failure. A regular output the
+tool did not write is not in the output directory listing, so Pulsar never
+tries to stage it out.
+
+This manager option applies only to outputs Pulsar stages out itself, such as
+with ``remote_transfer``. Galaxy's destination parameter of the same name (see
+:doc:`galaxy_conf`) applies only to outputs Galaxy collects with ``copy`` or
+``hardlink``; setting it in Galaxy does not change Pulsar's checks.
 
 
 .. _DRMAA: http://www.drmaa.org/
