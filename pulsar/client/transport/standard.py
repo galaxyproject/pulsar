@@ -27,8 +27,8 @@ class UrllibTransport:
         # data is intentionally not used here (it is part of the request object), the parameter remains for tests
         return urlopen(request, timeout=self.timeout)
 
-    def execute(self, url, method=None, data=None, input_path=None, output_path=None):
-        request = self.__request(url, data, method)
+    def execute(self, url, method=None, data=None, input_path=None, output_path=None, headers=None):
+        request = self.__request(url, data, method, headers)
         input = None
         try:
             if input_path:
@@ -68,8 +68,11 @@ class UrllibTransport:
         else:
             return response.read()
 
-    def __request(self, url, data, method):
+    def __request(self, url, data, method, headers):
         request = Request(url=url, data=data)
+        for name, value in (headers or {}).items():
+            # Not sent on to a redirect's target, which may be another host: one of these is the private token.
+            request.add_unredirected_header(name, value)
         if method:
             request.get_method = lambda: method
         return request
