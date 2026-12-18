@@ -8,6 +8,9 @@ History
 ---------------------
 0.16.7.dev0
 ---------------------
+* Create the ``unstructured`` job directory when setting up a job, so container
+  bind mounts of it don't fail before any unstructured files are staged.
+  `Pull Request 558`_
 
 * Reconnect an AMQP consumer when its heartbeat finds the broker gone, instead
   of logging an error and leaving the consumer on the dead connection, where
@@ -995,6 +998,7 @@ History
 
 
 .. github_links
+.. _Pull Request 558: https://github.com/galaxyproject/pulsar/pull/558
 .. _Pull Request 602: https://github.com/galaxyproject/pulsar/pull/602
 .. _Pull Request 560: https://github.com/galaxyproject/pulsar/pull/560
 .. _Pull Request 572: https://github.com/galaxyproject/pulsar/pull/572
