@@ -1,7 +1,9 @@
 """Tests for ``pulsar.client.amqp_exchange``."""
 
 import functools
+import logging
 import os
+import ssl
 import threading
 import time
 
@@ -16,6 +18,15 @@ from pulsar.client.util import MessageQueueUUIDStore
 from .test_utils import (
     skip_unless_module,
 )
+
+try:
+    from .fake_amqp_broker import (
+        FakeAmqpBroker,
+        write_self_signed_certificate,
+    )
+except ImportError:
+    # Needs py-amqp, which comes with kombu: the tests using it are skipped without kombu.
+    pass
 
 TEST_CONNECTION = "memory://test_amqp"
 
@@ -173,7 +184,7 @@ def spy_on_consume(monkeypatch):
         connection_kwargs.append(kwargs)
         return original_connection(self, connection_string, **kwargs)
 
-    def start_heartbeat(self, queue_name, connection):
+    def start_heartbeat(self, queue_name, connection, errors):
         heartbeat_queues.append(queue_name)
         return None
 
@@ -257,6 +268,58 @@ def test_heartbeat_does_not_leak_between_exchanges(monkeypatch):
     assert [kwargs["heartbeat"] for kwargs in connection_kwargs] == [
         amqp_exchange.DEFAULT_HEARTBEAT, 0,
     ]
+
+
+class StopConsuming:
+    """``check`` object letting ``consume()`` run until ``stop()`` is called."""
+
+    def __init__(self):
+        self.stopped = threading.Event()
+
+    def stop(self):
+        self.stopped.set()
+
+    def __bool__(self):
+        return not self.stopped.is_set()
+
+
+@skip_unless_module("kombu")
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("tls", [False, True], ids=["tcp", "tls"])
+def test_consumer_reconnects_when_heartbeats_show_broker_lost(tmp_path, caplog, tls):
+    """GALAXY-MAIN-6D: a consumer reconnects when its heartbeat thread finds the broker gone.
+
+    The broker drops off without closing the connection, so reading from it raises nothing,
+    and only the missing heartbeats show that it is lost. The heartbeat thread used to log
+    that as an error and exit, leaving the consumer to drain the dead connection forever,
+    and, over TLS, unable to stop, because closing it waited for the broker to answer.
+    """
+    ssl_context = None
+    connect_ssl = None
+    if tls:
+        cert_path, key_path = write_self_signed_certificate(tmp_path)
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_context.load_cert_chain(cert_path, key_path)
+        connect_ssl = {"cert_reqs": ssl.CERT_NONE}
+    broker = FakeAmqpBroker(lost_connections=1, ssl_context=ssl_context)
+    exchange = amqp_exchange.PulsarExchange(
+        broker.url, "heartbeat_lost", connect_ssl=connect_ssl, heartbeat=1,
+    )
+    check = StopConsuming()
+    consumer = threading.Thread(target=exchange.consume, args=("status_update", None, check), daemon=True)
+    consumer.start()
+    try:
+        # py-amqp gives up on the broker after two heartbeat intervals without data from it.
+        assert broker.wait_for_consumers(2, timeout=15), "consumer did not reconnect"
+    finally:
+        check.stop()
+        consumer.join(10)
+        broker.stop()
+    assert not consumer.is_alive(), "consumer did not stop"
+    # The new connection is closed with Connection.Close (the lost one cannot record one).
+    assert broker.connections_closed == [1]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert "Got ConnectionForced, will retry: Too many heartbeats missed" in caplog.messages
 
 
 def test_publish_kwds_no_retry_by_default():

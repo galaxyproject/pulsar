@@ -51,6 +51,8 @@ DEFAULT_HEARTBEAT = 580
 DEFAULT_RECONNECT_CONSUMER_WAIT = 1
 DEFAULT_HEARTBEAT_WAIT = 1
 DEFAULT_HEARTBEAT_JOIN_TIMEOUT = 10
+# How long closing a connection whose broker stopped answering may wait for it.
+LOST_CONNECTION_CLOSE_TIMEOUT = 1
 
 ACK_QUEUE_SUFFIX = "_ack"
 ACK_UUID_KEY = 'acknowledge_uuid'
@@ -160,16 +162,28 @@ class PulsarExchange:
         callbacks = [functools.partial(self.__handle_message, callback)]
         while check:
             heartbeat_thread = None
+            # The heartbeat thread adds the error that showed the broker gone.
+            heartbeat_errors = []
             try:
                 with self.connection(self.__url, **connection_kwargs) as connection:
                     with Consumer(connection, queues=[queue], callbacks=callbacks, accept=['json']):
                         if self.__heartbeat:
-                            heartbeat_thread = self.__start_heartbeat(queue_name, connection)
-                        while check and connection.connected:
+                            # Taken while connected: once the connection is lost, kombu's
+                            # ``connection`` property opens a new one instead.
+                            transport_connection = connection.connection
+                            heartbeat_thread = self.__start_heartbeat(queue_name, connection, heartbeat_errors)
+                        while check and connection.connected and not heartbeat_errors:
                             try:
                                 connection.drain_events(timeout=self.__timeout)
                             except (socket.timeout, TimeoutError):
                                 pass
+                        if heartbeat_errors:
+                            # Without this, a connection that died without the socket
+                            # noticing (no FIN or RST from the broker) would be drained
+                            # for good, and nothing more consumed from the queue. A failed
+                            # heartbeat write also ends the loop, through ``connected``.
+                            self.__discard_connection(connection, transport_connection)
+                            raise heartbeat_errors[0]
             except self.recoverable_exceptions as exc:
                 self.__handle_io_error(exc, heartbeat_thread)
             except BaseException:
@@ -263,12 +277,33 @@ class PulsarExchange:
         except Exception:
             log.exception("Interrupted sleep while waiting to reconnect to message queue, may restart unless problems encountered.")
 
-    def heartbeat(self, connection):
+    @staticmethod
+    def __discard_connection(connection, transport_connection):
+        """Close a connection whose broker stopped answering, without waiting for the broker.
+
+        Closing a TLS connection waits for the broker's close_notify on a socket that has no
+        timeout, which a lost broker never sends.
+        """
+        sock = getattr(transport_connection, "sock", None)
+        if sock is not None:
+            sock.settimeout(LOST_CONNECTION_CLOSE_TIMEOUT)
+        # Unlike release(), collect() does not send AMQP's Connection.Close and wait for CloseOk.
+        connection.collect()
+
+    def heartbeat(self, connection, errors):
+        """Send heartbeats on ``connection``, and check that the broker's arrive, until it closes.
+
+        If the broker is gone (no heartbeats from it, or sending one fails), add the
+        error to ``errors`` and return: the consumer then reconnects, and logs the error.
+        """
         log.debug('AMQP heartbeat thread alive')
         try:
             while connection.connected:
                 connection.heartbeat_check()
                 sleep(DEFAULT_HEARTBEAT_WAIT)
+        except self.recoverable_exceptions as exc:
+            log.debug('AMQP heartbeat found the connection lost: %r', exc)
+            errors.append(exc)
         except BaseException:
             log.exception("Problem with heartbeat, leaving heartbeat method in problematic state!")
             raise
@@ -431,9 +466,9 @@ class PulsarExchange:
                 key_prefix = "pulsar_%s_" % self.__manager_name
         return key_prefix
 
-    def __start_heartbeat(self, queue_name, connection):
+    def __start_heartbeat(self, queue_name, connection, errors):
         thread_name = "consume-heartbeat-%s" % (self.__queue_name(queue_name))
-        thread = threading.Thread(name=thread_name, target=self.heartbeat, args=(connection,))
+        thread = threading.Thread(name=thread_name, target=self.heartbeat, args=(connection, errors))
         thread.start()
         return thread
 

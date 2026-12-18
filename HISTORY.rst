@@ -9,6 +9,9 @@ History
 0.16.7.dev0
 ---------------------
 
+* Reconnect an AMQP consumer when its heartbeat finds the broker gone, instead
+  of logging an error and leaving the consumer on the dead connection, where
+  it consumed nothing more and, over TLS, could not stop. `Pull Request 604`_
 
 
 ---------------------
@@ -997,6 +1000,7 @@ History
 .. _Pull Request 572: https://github.com/galaxyproject/pulsar/pull/572
 .. _Pull Request 601: https://github.com/galaxyproject/pulsar/pull/601
 .. _Pull Request 603: https://github.com/galaxyproject/pulsar/pull/603
+.. _Pull Request 604: https://github.com/galaxyproject/pulsar/pull/604
 .. _Pull Request 600: https://github.com/galaxyproject/pulsar/pull/600
 .. _Pull Request 599: https://github.com/galaxyproject/pulsar/pull/599
 .. _Pull Request 598: https://github.com/galaxyproject/pulsar/pull/598
