@@ -6,7 +6,7 @@ History
 .. to_doc
 
 ---------------------
-0.16.7.dev0
+0.16.7 (2026-12-28)
 ---------------------
 
 * Reconnect an AMQP consumer when its heartbeat finds the broker gone, instead
