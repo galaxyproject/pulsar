@@ -46,6 +46,14 @@ pulsar.managers.queued\_condor module
    :show-inheritance:
    :undoc-members:
 
+pulsar.managers.queued\_htcondor module
+---------------------------------------
+
+.. automodule:: pulsar.managers.queued_htcondor
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 pulsar.managers.queued\_drmaa module
 ------------------------------------
 
