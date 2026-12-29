@@ -143,6 +143,8 @@ authorization::
           userlist_allowed_users:
             - xxx
 
+The `userlist` plugin checks the username the authentication plugin returns, so
+it cannot be used without an ``authentication`` section.
 
 See the `plugins folder
 <https://github.com/galaxyproject/pulsar/blob/master/pulsar/user_auth/methods>`_
