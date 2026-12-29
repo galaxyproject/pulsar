@@ -1,4 +1,5 @@
 import os
+import shlex
 import subprocess
 
 SSH_OPTIONS = ['-o', 'StrictHostKeyChecking=no', '-o', 'PreferredAuthentications=publickey', '-o', 'PubkeyAuthentication=yes']
@@ -7,6 +8,7 @@ SSH_OPTIONS = ['-o', 'StrictHostKeyChecking=no', '-o', 'PreferredAuthentications
 def rsync_get_file(uri_from, uri_to, user, host, port, key):
     cmd = [
         'rsync',
+        '-s',
         '-e',
         'ssh -i {} -p {} {}'.format(key, port, ' '.join(SSH_OPTIONS)),
         f'{user}@{host}:{uri_from}',
@@ -19,6 +21,7 @@ def rsync_post_file(uri_from, uri_to, user, host, port, key):
     _ensure_dir(uri_to, key, port, user, host)
     cmd = [
         'rsync',
+        '-s',
         '-e',
         'ssh -i {} -p {} {}'.format(key, port, ' '.join(SSH_OPTIONS)),
         uri_from,
@@ -40,7 +43,7 @@ def scp_post_file(uri_from, uri_to, user, host, port, key):
 
 def _ensure_dir(uri_to, key, port, user, host):
     directory = os.path.dirname(uri_to)
-    cmd = ['ssh', '-i', key, '-p', str(port), *SSH_OPTIONS, f'{user}@{host}', 'mkdir', '-p', directory]
+    cmd = ['ssh', '-i', key, '-p', str(port), *SSH_OPTIONS, f'{user}@{host}', 'mkdir', '-p', shlex.quote(directory)]
     _call(cmd)
 
 
