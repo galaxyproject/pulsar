@@ -27,6 +27,8 @@ from typing import (
     Optional,
 )
 
+from pulsar.client.util import removed_if_unwritable
+
 log = logging.getLogger(__name__)
 
 DEFAULT_DRAIN_INTERVAL = 5.0
@@ -147,17 +149,10 @@ class StatusUpdateOutbox:
     def _persist(self, filename: str, record: str) -> None:
         path = os.path.join(self._store_dir, filename)
         tmp_path = path + TMP_SUFFIX
-        try:
+        with removed_if_unwritable(tmp_path):
             with open(tmp_path, "w") as fh:
                 fh.write(record)
             os.replace(tmp_path, path)
-        except OSError:
-            # Over a size quota the file is created but cannot be filled.
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
 
     def drain_once(self) -> int:
         """Attempt to publish all currently pending messages once.
@@ -211,10 +206,7 @@ class StatusUpdateOutbox:
             return
         except (OSError, json.JSONDecodeError):
             log.exception("Corrupt outbox entry %s, removing", path)
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            self._remove(path)
             return
         # publish_fn is a user-supplied callback (kombu publish, HTTP POST,
         # etc.) — its failure modes are not enumerable from here, so we
@@ -234,12 +226,15 @@ class StatusUpdateOutbox:
                 if self._held.pop(filename, None) is not None:
                     return
             # Another drain, by stop(), has published it or written it to disk meanwhile.
+        self._remove(path)
+
+    def _remove(self, path: str) -> None:
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
         except OSError:
-            log.exception("Failed to remove outbox entry after successful publish: %s", path)
+            log.exception("Failed to remove outbox entry: %s", path)
 
     def _persist_held(self, filename: str, record: str) -> None:
         with self._lock:
