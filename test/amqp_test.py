@@ -6,6 +6,7 @@ import os
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -456,6 +457,14 @@ def drain(exchange, connection, name):
     return payloads
 
 
+@contextmanager
+def shut_down_afterwards(client_manager):
+    try:
+        yield
+    finally:
+        client_manager.shutdown(ensure_cleanup=True)
+
+
 def pulsar_and_galaxy(tmp_path, manager_name):
     """A Pulsar server exchange and the Galaxy client manager consuming its status updates."""
     pulsar_exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, manager_name, republish_time=0)
@@ -491,7 +500,7 @@ def test_status_update_failing_in_galaxy_is_published_again(tmp_path):
         drain(pulsar_exchange, connection, "status_update")
         drain(pulsar_exchange, connection, "status_update_ack")
         client_manager.ensure_has_status_update_callback(galaxy_callback)
-        try:
+        with shut_down_afterwards(client_manager):
             pulsar_exchange.publish("status_update", {"job_id": "1", "status": "complete"})
             (status_uuid,) = list(pulsar_exchange.publish_uuid_store)
             wait_for(lambda: len(attempts) == 1)
@@ -512,8 +521,6 @@ def test_status_update_failing_in_galaxy_is_published_again(tmp_path):
             wait_for(lambda: acknowledgements.extend(drain(pulsar_exchange, connection, "status_update_ack")) or len(acknowledgements) == 2)
             assert acknowledgements[1] == {amqp_exchange.ACK_UUID_RESPONSE_KEY: status_uuid}
             assert attempts == ["complete", "complete"]
-        finally:
-            client_manager.shutdown(ensure_cleanup=True)
 
 
 @skip_unless_module("kombu")
@@ -534,13 +541,11 @@ def test_status_update_failing_in_galaxy_without_acknowledgements_keeps_consumer
     with pulsar_exchange.connection(pulsar_exchange.url) as connection:
         drain(pulsar_exchange, connection, "status_update")
         client_manager.ensure_has_status_update_callback(galaxy_callback)
-        try:
+        with shut_down_afterwards(client_manager):
             pulsar_exchange.publish("status_update", {"job_id": "1", "status": "complete"})
             pulsar_exchange.publish("status_update", {"job_id": "2", "status": "complete"})
             wait_for(lambda: attempts == ["1", "2"])
             assert client_manager.callback_thread.is_alive()
-        finally:
-            client_manager.shutdown(ensure_cleanup=True)
 
 
 @skip_unless_module("kombu")

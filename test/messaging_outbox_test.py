@@ -10,6 +10,7 @@ import errno
 import logging
 import os
 import threading
+from contextlib import contextmanager
 
 import pytest
 
@@ -40,63 +41,53 @@ class _Recorder:
             return len(self.calls)
 
 
-def test_enqueue_persists_and_publishes_on_happy_path(tmp_path):
-    recorder = _Recorder()
-    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=0.1)
+@contextmanager
+def _running_outbox(directory, publish):
+    outbox = StatusUpdateOutbox(str(directory), publish, drain_interval=0.05)
     outbox.start()
     try:
+        yield outbox
+    finally:
+        outbox.stop()
+
+
+def test_enqueue_persists_and_publishes_on_happy_path(tmp_path):
+    recorder = _Recorder()
+    with _running_outbox(tmp_path, recorder) as outbox:
         outbox.enqueue({"job_id": "j1", "status": "complete"})
         wait_for(lambda: recorder.call_count, "one publish call", until=lambda n: n == 1)
         wait_for(lambda: outbox.pending_count(), "the outbox to drain", until=lambda n: n == 0)
-    finally:
-        outbox.stop()
 
 
 def test_enqueue_does_not_raise_when_publish_fails(tmp_path):
     recorder = _Recorder(fail_until_attempt=10**6)
-    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=0.05)
-    outbox.start()
-    try:
+    with _running_outbox(tmp_path, recorder) as outbox:
         outbox.enqueue({"job_id": "j1", "status": "complete"})
         wait_for(lambda: outbox.pending_count(), "one pending update", until=lambda n: n == 1)
         assert any(f.endswith(".json") for f in os.listdir(str(tmp_path)))
-    finally:
-        outbox.stop()
 
 
 def test_drain_retries_until_publish_succeeds(tmp_path):
     recorder = _Recorder(fail_until_attempt=3)
-    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=0.05)
-    outbox.start()
-    try:
+    with _running_outbox(tmp_path, recorder) as outbox:
         outbox.enqueue({"job_id": "j1", "status": "complete"})
         wait_for(lambda: outbox.pending_count(), "the outbox to drain", until=lambda n: n == 0, timeout=10)
         assert recorder.call_count >= 4
-    finally:
-        outbox.stop()
 
 
 def test_restart_replays_pending_entries(tmp_path):
     recorder1 = _Recorder(fail_until_attempt=10**6)
-    outbox1 = StatusUpdateOutbox(str(tmp_path), recorder1, drain_interval=0.05)
-    outbox1.start()
-    try:
+    with _running_outbox(tmp_path, recorder1) as outbox1:
         outbox1.enqueue({"job_id": "j1", "status": "complete"})
         outbox1.enqueue({"job_id": "j2", "status": "failed"})
         wait_for(lambda: outbox1.pending_count(), "two pending updates", until=lambda n: n == 2)
-    finally:
-        outbox1.stop()
 
     recorder2 = _Recorder()
-    outbox2 = StatusUpdateOutbox(str(tmp_path), recorder2, drain_interval=0.05)
-    outbox2.start()
-    try:
+    with _running_outbox(tmp_path, recorder2) as outbox2:
         wait_for(lambda: outbox2.pending_count(), "the outbox to drain", until=lambda n: n == 0, timeout=10)
         assert recorder2.call_count == 2
         delivered_ids = {p["job_id"] for p in recorder2.calls}
         assert delivered_ids == {"j1", "j2"}
-    finally:
-        outbox2.stop()
 
 
 def test_corrupt_entry_is_removed_and_does_not_block_drain(tmp_path):
@@ -104,15 +95,11 @@ def test_corrupt_entry_is_removed_and_does_not_block_drain(tmp_path):
     bad_path = os.path.join(str(tmp_path), "bad.json")
     with open(bad_path, "w") as fh:
         fh.write("not-valid-json{")
-    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=0.05)
-    outbox.start()
-    try:
+    with _running_outbox(tmp_path, recorder) as outbox:
         outbox.enqueue({"job_id": "j1", "status": "complete"})
         wait_for(lambda: outbox.pending_count(), "the outbox to drain", until=lambda n: n == 0)
         assert recorder.call_count == 1
         assert not os.path.exists(bad_path)
-    finally:
-        outbox.stop()
 
 
 def test_drain_once_returns_remaining_count(tmp_path):
@@ -166,14 +153,10 @@ def test_build_status_outbox_creates_outbox_under_persistence_dir(tmp_path):
 ])
 def test_payload_round_trips_through_disk(tmp_path, payload):
     seen = []
-    outbox = StatusUpdateOutbox(str(tmp_path), seen.append, drain_interval=0.05)
-    outbox.start()
-    try:
+    with _running_outbox(tmp_path, seen.append) as outbox:
         outbox.enqueue(payload)
         wait_for(lambda: len(seen), "one published payload", until=lambda n: n == 1)
         assert seen[0] == payload
-    finally:
-        outbox.stop()
 
 
 def test_drain_is_fifo(tmp_path):
@@ -207,17 +190,13 @@ def test_update_that_cannot_be_persisted_is_retried_until_published(tmp_path, mo
     """Used to be published once, and dropped if that failed."""
     FullDisk(monkeypatch, tmp_path, limit="blocks")
     recorder = _Recorder(fail_until_attempt=3)
-    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=0.05)
-    outbox.start()
-    try:
+    with _running_outbox(tmp_path, recorder) as outbox:
         payload = {"job_id": "j1", "status": "failed"}
         outbox.enqueue(payload)
         wait_for(lambda: recorder.call_count, "the publish to be retried until it succeeds", until=lambda n: n == 4)
         wait_for(lambda: outbox.pending_count(), "the outbox to drain", until=lambda n: n == 0)
         assert recorder.calls == [payload] * 4
         assert os.listdir(str(tmp_path)) == []
-    finally:
-        outbox.stop()
 
 
 def test_update_held_in_memory_is_persisted_once_the_disk_is_writable(tmp_path, monkeypatch):

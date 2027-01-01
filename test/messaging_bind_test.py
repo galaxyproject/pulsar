@@ -18,7 +18,10 @@ from pulsar.messaging import (
     QueueState,
     RelayState,
 )
-from .amqp_test import drain
+from .amqp_test import (
+    drain,
+    shut_down_afterwards,
+)
 from .test_utils import (
     FullDisk,
     minimal_app_for_managers,
@@ -83,7 +86,7 @@ def test_amqp_binding_handles_setup_messages_over_quota(tmp_path, monkeypatch):
             drain(galaxy.exchange, connection, f"{queue}_ack")
         galaxy.ensure_has_status_update_callback(lambda body: received.append((body["job_id"], body["status"])))
         galaxy.ensure_has_ack_consumers()
-        try:
+        with shut_down_afterwards(galaxy):
             with _manager_over_quota(name, tmp_path, monkeypatch, state, bind):
                 for job_id in ("82146497", "82148789"):
                     galaxy.exchange.publish("setup", {**SETUP_MESSAGE, "job_id": job_id})
@@ -92,8 +95,6 @@ def test_amqp_binding_handles_setup_messages_over_quota(tmp_path, monkeypatch):
                     until=lambda updates: updates == [("82146497", "failed"), ("82148789", "failed")],
                 )
                 wait_for(lambda: list(galaxy.exchange.publish_uuid_store), "setup acknowledgements", until=lambda uuids: not uuids)
-        finally:
-            galaxy.shutdown(ensure_cleanup=True)
 
 
 @skip_unless_module("pulsar_relay_client")
