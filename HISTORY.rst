@@ -9,6 +9,11 @@ History
 0.16.8.dev0
 ---------------------
 
+* Keep status updates and AMQP acknowledgement UUIDs in memory, and retry them,
+  when the persistence directory cannot be written, for example because the disk
+  is over quota. Before, the ``failed`` status of a job whose setup failed for
+  that reason was dropped and the job stayed queued in Galaxy, and AMQP
+  consumers stopped handling messages. `Pull Request 607`_
 
 
 ---------------------
@@ -1007,6 +1012,7 @@ History
 .. _Pull Request 601: https://github.com/galaxyproject/pulsar/pull/601
 .. _Pull Request 603: https://github.com/galaxyproject/pulsar/pull/603
 .. _Pull Request 604: https://github.com/galaxyproject/pulsar/pull/604
+.. _Pull Request 607: https://github.com/galaxyproject/pulsar/pull/607
 .. _Pull Request 600: https://github.com/galaxyproject/pulsar/pull/600
 .. _Pull Request 599: https://github.com/galaxyproject/pulsar/pull/599
 .. _Pull Request 598: https://github.com/galaxyproject/pulsar/pull/598
