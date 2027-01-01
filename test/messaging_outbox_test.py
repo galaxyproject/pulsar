@@ -6,13 +6,18 @@ on disk, the drain thread must retry until publish succeeds, and surviving
 on-disk entries must be replayed when a fresh outbox is constructed against
 the same directory (the restart case).
 """
+import errno
+import logging
 import os
 import threading
 
 import pytest
 
 from pulsar.messaging.outbox import StatusUpdateOutbox
-from .test_utils import wait_for
+from .test_utils import (
+    FullDisk,
+    wait_for,
+)
 
 
 class _Recorder:
@@ -196,3 +201,119 @@ def test_drain_is_fifo_across_restart(tmp_path):
     o2.enqueue({"job_id": "j1", "status": "complete"})
     o2.drain_once()
     assert [p["status"] for p in seen] == ["preprocessing", "running", "complete"]
+
+
+@pytest.mark.parametrize("limit", ["files", "blocks"])
+def test_update_that_cannot_be_persisted_is_retried_until_published(tmp_path, monkeypatch, limit):
+    """Used to be published once, and dropped if that failed."""
+    FullDisk(monkeypatch, tmp_path, limit=limit)
+    recorder = _Recorder(fail_until_attempt=3)
+    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=0.05)
+    outbox.start()
+    try:
+        payload = {"job_id": "j1", "status": "failed"}
+        outbox.enqueue(payload)
+        wait_for(lambda: recorder.call_count, "the publish to be retried until it succeeds", until=lambda n: n == 4)
+        wait_for(lambda: outbox.pending_count(), "the outbox to drain", until=lambda n: n == 0)
+        assert recorder.calls == [payload] * 4
+        assert os.listdir(str(tmp_path)) == []
+    finally:
+        outbox.stop()
+
+
+def test_update_held_in_memory_is_persisted_once_the_disk_is_writable(tmp_path, monkeypatch):
+    disk = FullDisk(monkeypatch, tmp_path)
+    outbox = StatusUpdateOutbox(str(tmp_path), _Recorder(fail_until_attempt=10**6), drain_interval=3600)
+    outbox.enqueue({"job_id": "j1", "status": "failed"})
+    assert outbox.drain_once() == 1
+    assert os.listdir(str(tmp_path)) == []
+
+    disk.free()
+    assert outbox.drain_once() == 1
+    assert len(os.listdir(str(tmp_path))) == 1
+
+    # As after a restart.
+    seen = []
+    restarted = StatusUpdateOutbox(str(tmp_path), seen.append, drain_interval=3600)
+    assert restarted.drain_once() == 0
+    assert seen == [{"job_id": "j1", "status": "failed"}]
+
+
+def test_drain_is_fifo_across_disk_and_memory(tmp_path, monkeypatch):
+    seen = []
+    outbox = StatusUpdateOutbox(str(tmp_path), seen.append, drain_interval=3600)
+    disk = FullDisk(monkeypatch, tmp_path)
+    for full, job_status in [(False, "preprocessing"), (True, "queued"), (False, "running"), (True, "complete")]:
+        disk.full = full
+        outbox.enqueue({"job_id": "j1", "status": job_status})
+    outbox.drain_once()
+    assert [p["status"] for p in seen] == ["preprocessing", "queued", "running", "complete"]
+
+
+def test_update_held_in_memory_is_published_when_the_directory_cannot_be_listed(tmp_path, monkeypatch):
+    recorder = _Recorder(fail_until_attempt=1)
+    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=3600)
+    FullDisk(monkeypatch, tmp_path)
+    outbox.enqueue({"job_id": "j1", "status": "failed"})
+    assert outbox.drain_once() == 1
+
+    def listdir(path):
+        raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    # Raised by the count of what is still pending, which the drain thread logs.
+    with pytest.raises(OSError):
+        outbox.drain_once()
+    assert recorder.calls == [{"job_id": "j1", "status": "failed"}] * 2
+
+
+def test_stop_reports_updates_lost_with_the_process(tmp_path, monkeypatch, caplog):
+    FullDisk(monkeypatch, tmp_path)
+    outbox = StatusUpdateOutbox(str(tmp_path), _Recorder(fail_until_attempt=10**6), drain_interval=3600)
+    outbox.enqueue({"job_id": "j1", "status": "failed"})
+    caplog.clear()
+    outbox.stop()
+    (message,) = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert "failed for job j1" in message
+
+
+def test_update_enqueued_after_stop_is_published_over_quota(tmp_path, monkeypatch, caplog):
+    """A job's staging thread can outlive the outbox, whose drain thread is gone by then."""
+    FullDisk(monkeypatch, tmp_path)
+    recorder = _Recorder(fail_until_attempt=1)
+    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=3600)
+    outbox.start()
+    outbox.stop()
+    outbox.enqueue({"job_id": "j1", "status": "failed"})
+    assert "it is lost when Pulsar exits: failed for job j1" in caplog.text
+    outbox.enqueue({"job_id": "j2", "status": "failed"})
+    assert recorder.calls[-1] == {"job_id": "j2", "status": "failed"}
+    assert "for job j2" not in caplog.text
+
+
+def test_update_published_by_final_drain_is_not_written_by_a_slower_one(tmp_path, monkeypatch):
+    """stop() does not wait for a publish that hangs. If that fails in the end, it must
+    not leave an update on disk that the final drain has published already.
+    """
+    disk = FullDisk(monkeypatch, tmp_path)
+    hanging = threading.Event()
+    fail = threading.Event()
+    published = []
+
+    def publish(payload):
+        if threading.current_thread() is not threading.main_thread():
+            hanging.set()
+            fail.wait(10)
+            raise RuntimeError("broker down")
+        published.append(payload)
+
+    outbox = StatusUpdateOutbox(str(tmp_path), publish, drain_interval=3600)
+    outbox.enqueue({"job_id": "j1", "status": "running"})
+    outbox.start()
+    assert hanging.wait(5)
+    outbox.stop(timeout=0.01)
+    assert published == [{"job_id": "j1", "status": "running"}]
+    disk.free()
+    fail.set()
+    outbox._thread.join(5)
+    assert os.listdir(str(tmp_path)) == []

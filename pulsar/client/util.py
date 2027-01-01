@@ -33,6 +33,10 @@ from threading import (
     Event,
     Lock,
 )
+from typing import (
+    Dict,
+    Tuple,
+)
 from weakref import WeakValueDictionary
 
 log = logging.getLogger(__name__)
@@ -327,6 +331,11 @@ class ClientJsonEncoder(json.JSONEncoder):
 class MessageQueueUUIDStore:
     """Persistent dict-like object for persisting message queue UUIDs that are
     awaiting acknowledgement or that have been operated on.
+
+    A UUID that cannot be written, say because the disk is full, is held in memory
+    instead, so that messages keep flowing. Until ``persist_held()`` or storing another
+    UUID manages to write it, other processes sharing the directory do not see it, and
+    it is lost if this process exits.
     """
 
     def __init__(self, persistence_directory, subdirs=None):
@@ -338,18 +347,65 @@ class MessageQueueUUIDStore:
         except OSError as exc:
             if exc.errno != EEXIST:
                 raise
+        # JSON value and time by UUID. Changed only under the lock. A UUID leaves it only
+        # once its file is written, so reading it before the directory needs no lock.
+        self.__held: Dict[str, Tuple[str, float]] = {}
+        self.__held_lock = Lock()
 
     def __path(self, item):
         return join(self.__store, item)
 
     def __contains__(self, item):
-        return exists(self.__path(item))
+        return item in self.__held or exists(self.__path(item))
 
     def __setitem__(self, key, value):
-        with open(self.__path(key), "w") as f:
-            f.write(json.dumps(value))
+        contents = json.dumps(value)
+        try:
+            self.__write(key, contents)
+        except OSError:
+            log.exception("Failed to write UUID %s to %s, holding it in memory", key, self.__store)
+            with self.__held_lock:
+                self.__held[key] = (contents, time.time())
+        else:
+            self.persist_held()
+
+    def __write(self, key, contents):
+        path = self.__path(key)
+        try:
+            with open(path, "w") as f:
+                f.write(contents)
+        except OSError:
+            # Over a size quota the file is created but stays empty. Left behind, it would
+            # pass for a UUID that was stored.
+            try:
+                unlink(path)
+            except OSError:
+                pass
+            raise
+
+    def persist_held(self):
+        """Write the UUIDs held in memory to disk, as far as that is possible again."""
+        if not self.__held:
+            return
+        with self.__held_lock:
+            for key, (contents, _) in list(self.__held.items()):
+                try:
+                    self.__write(key, contents)
+                except OSError as exc:
+                    log.warning("Still holding %d UUIDs in memory that cannot be written to %s: %s",
+                                len(self.__held), self.__store, exc)
+                    return
+                del self.__held[key]
+
+    def discard_held(self, key):
+        """Forget ``key`` if it is held in memory, leaving one on disk alone."""
+        with self.__held_lock:
+            self.__held.pop(key, None)
 
     def __getitem__(self, key):
+        held = self.__held.get(key)
+        if held is not None:
+            return json.loads(held[0])
         try:
             with open(self.__path(key)) as f:
                 return json.loads(f.read())
@@ -357,6 +413,9 @@ class MessageQueueUUIDStore:
             raise KeyError(key)
 
     def __delitem__(self, key):
+        with self.__held_lock:
+            if self.__held.pop(key, None) is not None:
+                return
         try:
             unlink(self.__path(key))
         except OSError as exc:
@@ -365,12 +424,17 @@ class MessageQueueUUIDStore:
             raise
 
     def __iter__(self):
-        return iter(listdir(self.__store))
+        with self.__held_lock:
+            held = list(self.__held)
+        return iter(dict.fromkeys(held + listdir(self.__store)))
 
     def keys(self):
         return iter(self)
 
     def get_time(self, key):
+        held = self.__held.get(key)
+        if held is not None:
+            return held[1]
         try:
             return os.stat(self.__path(key)).st_mtime
         except OSError as exc:
@@ -379,6 +443,11 @@ class MessageQueueUUIDStore:
             raise
 
     def set_time(self, key):
+        with self.__held_lock:
+            held = self.__held.get(key)
+            if held is not None:
+                self.__held[key] = (held[0], time.time())
+                return
         try:
             os.utime(self.__path(key), None)
         except OSError as exc:

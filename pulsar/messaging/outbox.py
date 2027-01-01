@@ -4,7 +4,9 @@ Provides at-least-once delivery of status updates from Pulsar to Galaxy,
 independent of broker durability. Each payload is written to disk before
 publish is attempted; the on-disk file is removed only after the publish
 callable returns successfully. A daemon thread retries any messages that
-remain on disk.
+remain on disk. A payload that cannot be written, say because the disk is full,
+is held in memory instead and retried the same way, but does not survive the
+process until it can be written.
 
 This addresses the most critical loss path in the job lifecycle: when the
 AMQP broker (or pulsar-relay) is unreachable at the moment a job reaches a
@@ -58,7 +60,11 @@ class StatusUpdateOutbox:
         self._drain_interval = drain_interval
         self._wakeup = threading.Event()
         self._stopping = threading.Event()
+        # Set once stop() is called: nothing drains what is enqueued after its final drain.
+        self._stopped = False
         self._lock = threading.Lock()
+        # Records that could not be written to disk, by the filename they would have.
+        self._held: Dict[str, str] = {}
         self._thread: Optional[threading.Thread] = None
         self._seq_lock = threading.Lock()
         self._next_seq = self._recover_next_seq()
@@ -84,11 +90,13 @@ class StatusUpdateOutbox:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stopping.clear()
+        self._stopped = False
         thread_name = "status-outbox-%s" % os.path.basename(self._store_dir.rstrip(os.sep))
         self._thread = threading.Thread(target=self._run, name=thread_name, daemon=True)
         self._thread.start()
 
     def stop(self, timeout: Optional[float] = None) -> None:
+        self._stopped = True
         self._stopping.set()
         self._wakeup.set()
         if self._thread is not None:
@@ -96,46 +104,60 @@ class StatusUpdateOutbox:
         # Final drain attempt so an orderly shutdown delivers anything that
         # was enqueued just before the stop signal. If the publish destination
         # is unreachable, entries remain on disk and are retried on restart.
+        # Those that cannot be written to disk either are lost.
         was_stopping = self._stopping.is_set()
         self._stopping.clear()
         try:
             self.drain_once()
         except OSError:
             log.exception("Final drain on outbox stop failed")
+        for filename in sorted(self._held):
+            self._report_lost(filename)
         if was_stopping:
             self._stopping.set()
 
     def enqueue(self, payload: Dict[str, Any]) -> None:
         """Persist payload and trigger an immediate drain pass.
 
-        Never raises. If the publish fails, the payload remains on disk and
-        the drain loop will keep retrying.
+        Never raises. If the publish fails, the payload remains on disk, or
+        in memory if it cannot be written, and the drain loop will keep
+        retrying.
         """
         message_id = uuid.uuid4().hex
         with self._seq_lock:
             seq = self._next_seq
             self._next_seq += 1
         filename = self._filename(seq, message_id)
+        record = json.dumps({"id": message_id, "seq": seq, "payload": payload, "ts": time()})
+        try:
+            self._persist(filename, record)
+        except OSError:
+            log.exception(
+                "Failed to persist status update to outbox %s, holding it in memory until it is published",
+                self._store_dir,
+            )
+            with self._lock:
+                self._held[filename] = record
+            if self._stopped:
+                # A job thread can outlive stop(), and this is the last chance to publish.
+                self._try_publish(filename)
+                self._report_lost(filename)
+        self._wakeup.set()
+
+    def _persist(self, filename: str, record: str) -> None:
         path = os.path.join(self._store_dir, filename)
         tmp_path = path + TMP_SUFFIX
         try:
             with open(tmp_path, "w") as fh:
-                json.dump(
-                    {"id": message_id, "seq": seq, "payload": payload, "ts": time()},
-                    fh,
-                )
+                fh.write(record)
             os.replace(tmp_path, path)
         except OSError:
-            log.exception("Failed to persist status update to outbox %s", self._store_dir)
-            # publish_fn is a user-supplied callback; we deliberately swallow
-            # any error from this best-effort fallback so enqueue() never
-            # raises into the postprocess thread.
+            # Over a size quota the file is created but cannot be filled.
             try:
-                self._publish_fn(payload)
-            except Exception:
-                log.exception("Direct publish failed for unwriteable outbox payload")
-            return
-        self._wakeup.set()
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     def drain_once(self) -> int:
         """Attempt to publish all currently pending messages once.
@@ -156,13 +178,17 @@ class StatusUpdateOutbox:
             return len(self._list())
 
     def _list(self) -> list:
+        entries = set(self._held)
         try:
-            return sorted(
-                f for f in os.listdir(self._store_dir)
-                if f.endswith(ENTRY_SUFFIX)
-            )
+            entries.update(f for f in os.listdir(self._store_dir) if f.endswith(ENTRY_SUFFIX))
         except FileNotFoundError:
-            return []
+            pass
+        except OSError:
+            if not entries:
+                raise
+            # What is held in memory can be published all the same.
+            log.exception("Failed to list outbox %s", self._store_dir)
+        return sorted(entries)
 
     def _filename(self, seq: int, message_id: str) -> str:
         return f"{seq:0{SEQ_WIDTH}d}-{message_id}{ENTRY_SUFFIX}"
@@ -174,9 +200,13 @@ class StatusUpdateOutbox:
 
     def _try_publish(self, filename: str) -> None:
         path = os.path.join(self._store_dir, filename)
+        held = self._held.get(filename)
         try:
-            with open(path) as fh:
-                record = json.load(fh)
+            if held is not None:
+                record = json.loads(held)
+            else:
+                with open(path) as fh:
+                    record = json.load(fh)
         except FileNotFoundError:
             return
         except (OSError, json.JSONDecodeError):
@@ -196,11 +226,44 @@ class StatusUpdateOutbox:
                 "Outbox publish failed for %s; will retry on next drain pass: %s",
                 filename, exc,
             )
+            if held is not None:
+                self._persist_held(filename, held)
             return
+        if held is not None:
+            with self._lock:
+                if self._held.pop(filename, None) is not None:
+                    return
+            # Another drain, by stop(), has published it or written it to disk meanwhile.
         try:
             os.unlink(path)
+        except FileNotFoundError:
+            pass
         except OSError:
             log.exception("Failed to remove outbox entry after successful publish: %s", path)
+
+    def _persist_held(self, filename: str, record: str) -> None:
+        with self._lock:
+            if filename not in self._held:
+                # Published by another drain: written now, it would be published again on restart.
+                return
+            try:
+                self._persist(filename, record)
+            except OSError as exc:
+                log.warning("Still holding outbox entry %s in memory, cannot write it: %s", filename, exc)
+            else:
+                del self._held[filename]
+
+    def _report_lost(self, filename: str) -> None:
+        """Log that the update is lost when Pulsar exits, if it is still held in memory."""
+        record = self._held.get(filename)
+        if record is None:
+            return
+        payload = json.loads(record)["payload"]
+        log.error(
+            "Stopped outbox %s with a status update that could be neither published nor written to disk, "
+            "it is lost when Pulsar exits: %s for job %s",
+            self._store_dir, payload.get("status"), payload.get("job_id"),
+        )
 
     def _run(self) -> None:
         log.info("Status update outbox drain thread starting (dir=%s)", self._store_dir)
