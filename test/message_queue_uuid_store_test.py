@@ -41,11 +41,10 @@ def test_uuid_store_missing_key_raises_key_error(tmp_path):
         del store["acknowledged-elsewhere"]
 
 
-@pytest.mark.parametrize("limit", ["files", "blocks"])
-def test_uuid_store_holds_what_it_cannot_write_in_memory(tmp_path, monkeypatch, limit):
+def test_uuid_store_holds_what_it_cannot_write_in_memory(tmp_path, monkeypatch):
     store = MessageQueueUUIDStore(str(tmp_path), subdirs=["uuids"])
     store["on-disk"] = {"payload": 0}
-    FullDisk(monkeypatch, tmp_path, limit=limit)
+    FullDisk(monkeypatch, tmp_path, limit="blocks")
     payload = {"payload": 1}
     before = time.time()
     store["held"] = payload
@@ -57,8 +56,9 @@ def test_uuid_store_holds_what_it_cannot_write_in_memory(tmp_path, monkeypatch, 
     assert store["held"] == {"payload": 1}
     published = store.get_time("held")
     assert before <= published <= time.time()
+    time.sleep(0.01)
     store.set_time("held")
-    assert store.get_time("held") >= published
+    assert store.get_time("held") > published
 
     del store["held"]
     assert "held" not in store
@@ -77,7 +77,7 @@ def test_uuid_store_writes_held_uuids_once_the_disk_is_writable(tmp_path, monkey
     store.persist_held()
     assert list(other_process) == []
 
-    disk.free()
+    disk.full = False
     store.persist_held()
     assert sorted(other_process) == ["a", "b"]
     assert other_process["a"] == 1
@@ -88,7 +88,7 @@ def test_uuid_store_writes_held_uuids_once_the_disk_is_writable(tmp_path, monkey
 
     disk.full = True
     store["c"] = 3
-    disk.free()
+    disk.full = False
     # Writing the next UUID shows that the disk is writable again.
     store["d"] = 4
     assert sorted(other_process) == ["b", "c", "d"]

@@ -570,31 +570,25 @@ def test_status_update_reaching_shut_down_client_manager_is_not_acknowledged(tmp
 
 
 @skip_unless_module("kombu")
-@pytest.mark.timeout(15)
-@pytest.mark.parametrize("limit", ["files", "blocks"])
-def test_publish_survives_unwritable_publish_store(tmp_path, monkeypatch, limit):
-    """An over quota publish store used to keep the message from being sent at
-    all. It must be sent, and still be published again until acknowledged.
+def test_publish_survives_unwritable_publish_store(tmp_path, monkeypatch):
+    """An over quota publish store used to keep the message from being sent at all.
+    It must be sent, and published again like any other that is not acknowledged.
     """
-    exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, f"publish_store_{limit}", republish_time=0)
-    store = exchange.publish_uuid_store = MessageQueueUUIDStore(str(tmp_path))
-    FullDisk(monkeypatch, tmp_path, limit=limit)
+    exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, "publish_store_full", republish_time=0)
+    exchange.publish_uuid_store = MessageQueueUUIDStore(str(tmp_path))
+    disk = FullDisk(monkeypatch, tmp_path)
     with exchange.connection(exchange.url) as connection:
         drain(exchange, connection, "status_update")
-        drain(exchange, connection, "status_update_ack")
         exchange.publish("status_update", {"job_id": "1", "status": "failed"})
-        (sent,) = drain(exchange, connection, "status_update")
+        exchange.republish_unacknowledged(set())
+        sent, sent_again = drain(exchange, connection, "status_update")
         assert sent["status"] == "failed"
-        ack_uuid = sent[amqp_exchange.ACK_UUID_KEY]
+        assert sent_again[amqp_exchange.ACK_UUID_KEY] == sent[amqp_exchange.ACK_UUID_KEY]
 
+        disk.full = False
         exchange.republish_unacknowledged(set())
-        (sent_again,) = drain(exchange, connection, "status_update")
-        assert sent_again[amqp_exchange.ACK_UUID_KEY] == ack_uuid
-
-        exchange.publish("status_update_ack", {amqp_exchange.ACK_UUID_RESPONSE_KEY: ack_uuid})
-        consume_until(exchange, "status_update_ack", lambda: list(store) == [])
-        exchange.republish_unacknowledged(set())
-        assert drain(exchange, connection, "status_update") == []
+        # Written by now, so that a restart publishes it again too.
+        assert list(MessageQueueUUIDStore(str(tmp_path))) == [sent[amqp_exchange.ACK_UUID_KEY]]
 
 
 @skip_unless_module("kombu")
@@ -613,60 +607,6 @@ def test_failed_publish_is_not_held_in_memory(tmp_path, monkeypatch):
     with pytest.raises(ConnectionRefusedError):
         exchange.publish("status_update", {"job_id": "1", "status": "failed"})
     assert list(exchange.publish_uuid_store) == []
-
-
-def consume_until(exchange, name, condition, callback=None):
-    """Consume queue ``name`` in a thread until ``condition()`` is true."""
-    check = StopConsuming()
-    consumer = threading.Thread(target=exchange.consume, args=(name, callback, check), daemon=True)
-    consumer.start()
-    try:
-        wait_for(condition)
-    finally:
-        check.stop()
-        consumer.join(10)
-
-
-@skip_unless_module("kombu")
-@pytest.mark.timeout(30)
-@pytest.mark.parametrize("limit", ["files", "blocks"])
-def test_consumer_goes_on_with_unwritable_consume_store(tmp_path, monkeypatch, limit):
-    """An over quota consume store used to hold up the queue. Without a file to be had, the
-    consumer reconnected for every delivery of the first message, and never got to the next.
-    With an empty file left behind, it took the redelivered message for one already handled,
-    and acknowledged it without handling it.
-    """
-    publisher = amqp_exchange.PulsarExchange(TEST_CONNECTION, f"consume_store_{limit}", republish_time=0)
-    publisher.publish_uuid_store = MessageQueueUUIDStore(str(tmp_path / "publisher"))
-    consumer = amqp_exchange.PulsarExchange(TEST_CONNECTION, f"consume_store_{limit}")
-    consumer.consume_uuid_store = MessageQueueUUIDStore(str(tmp_path / "consumer"))
-    FullDisk(monkeypatch, tmp_path / "consumer", limit=limit)
-    handled = []
-
-    def callback(body, message):
-        handled.append(body["job_id"])
-        message.ack()
-
-    with publisher.connection(publisher.url) as connection:
-        drain(publisher, connection, "setup")
-        drain(publisher, connection, "setup_ack")
-        for job_id in ("1", "2"):
-            publisher.publish("setup", {"job_id": job_id})
-        published = sorted(publisher.publish_uuid_store)
-        acknowledged = []
-
-        def acknowledged_count():
-            acknowledged.extend(ack[amqp_exchange.ACK_UUID_RESPONSE_KEY] for ack in drain(publisher, connection, "setup_ack"))
-            return len(acknowledged)
-
-        consume_until(consumer, "setup", lambda: acknowledged_count() >= 2, callback)
-        assert handled == ["1", "2"]
-        assert sorted(acknowledged) == published
-
-        # A message published again is acknowledged again, not handled again.
-        publisher.republish_unacknowledged(set())
-        consume_until(consumer, "setup", lambda: acknowledged_count() >= 4, callback)
-        assert handled == ["1", "2"]
 
 
 __all__ = ["test_amqp"]

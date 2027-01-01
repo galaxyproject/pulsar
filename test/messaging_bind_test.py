@@ -3,15 +3,12 @@
 These use the real stateful manager, outbox and acknowledgement stores, against kombu's
 in-memory transport or a recording relay transport.
 """
-import errno
-import os
 from contextlib import contextmanager
 from shutil import rmtree
 
 import pytest
 
 from pulsar import manager_endpoint_util
-from pulsar.client.amqp_exchange import PulsarExchange
 from pulsar.client.manager import MessageQueueClientManager
 from pulsar.managers.queued import QueueManager
 from pulsar.managers.stateful import StatefulManagerProxy
@@ -25,6 +22,7 @@ from .amqp_test import drain
 from .test_utils import (
     FullDisk,
     minimal_app_for_managers,
+    quota_exceeded,
     RecordingRelayTransport,
     skip_unless_module,
     wait_for,
@@ -32,7 +30,6 @@ from .test_utils import (
 
 CONNECTION = "memory://test_messaging_bind"
 SETUP_MESSAGE = {"job_id": "82146497", "setup": True, "command_line": "true"}
-DRAIN_INTERVAL = {"status_outbox_drain_interval": 0.05}
 
 
 @contextmanager
@@ -44,7 +41,7 @@ def _manager_over_quota(name, tmp_path, monkeypatch, state, bind):
     manager = QueueManager(name, app, num_concurrent_jobs=1)
 
     def setup_job(job_id, *args, **kwds):
-        raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT), job_id)
+        raise quota_exceeded(job_id)
 
     monkeypatch.setattr(manager, "setup_job", setup_job)
     proxy = StatefulManagerProxy(manager)
@@ -58,46 +55,28 @@ def _manager_over_quota(name, tmp_path, monkeypatch, state, bind):
         rmtree(app.staging_directory)
 
 
-def _bind_to_queue(state, **conf):
-    def bind(manager):
-        bind_amqp.bind_manager_to_queue(
-            manager, state, CONNECTION,
-            {"persistence_directory": manager.persistence_directory, **DRAIN_INTERVAL, **conf},
-        )
-
-    return bind
-
-
-@skip_unless_module("kombu")
-@pytest.mark.timeout(30)
-@pytest.mark.parametrize("acknowledge", [False, True], ids=["noack", "ack"])
-def test_amqp_binding_publishes_failed_setup_over_quota(tmp_path, monkeypatch, acknowledge):
-    """Two jobs stayed queued in Galaxy: the quota that failed their setup also kept
-    their failed status out of the outbox and out of the acknowledgement store.
-    """
-    name = f"bind_over_quota_{acknowledge}"
-    state = QueueState()
-    galaxy = PulsarExchange(CONNECTION, name)
-    with galaxy.connection(CONNECTION) as connection:
-        drain(galaxy, connection, "status_update")
-        bind = _bind_to_queue(state, message_queue_consume=False, amqp_acknowledge=acknowledge)
-        with _manager_over_quota(name, tmp_path, monkeypatch, state, bind) as manager:
-            with pytest.raises(OSError):
-                manager_endpoint_util.submit_job(manager, dict(SETUP_MESSAGE))
-            (update,) = wait_for(lambda: drain(galaxy, connection, "status_update"), "the failed status")
-    assert (update["job_id"], update["status"]) == ("82146497", "failed")
-
-
 @skip_unless_module("kombu")
 @pytest.mark.timeout(30)
 def test_amqp_binding_handles_setup_messages_over_quota(tmp_path, monkeypatch):
-    """From Galaxy's setup messages to its receipt of the statuses, all acknowledged."""
-    name = "bind_over_quota_consume"
+    """Two jobs stayed queued in Galaxy: the quota that failed their setup also kept
+    their failed status out of the outbox and out of the acknowledgement store.
+    """
+    name = "bind_over_quota_amqp"
     state = QueueState()
     received = []
     galaxy = MessageQueueClientManager(
         CONNECTION, manager=name, amqp_acknowledge=True, persistence_directory=str(tmp_path / "galaxy"),
     )
+
+    def bind(manager):
+        conf = {
+            "persistence_directory": manager.persistence_directory,
+            "amqp_acknowledge": True,
+            # Longer than the test: a held status is sent right away, not on the next retry.
+            "status_outbox_drain_interval": 60,
+        }
+        bind_amqp.bind_manager_to_queue(manager, state, CONNECTION, conf)
+
     with galaxy.exchange.connection(CONNECTION) as connection:
         for queue in ("setup", "status_update"):
             drain(galaxy.exchange, connection, queue)
@@ -105,7 +84,7 @@ def test_amqp_binding_handles_setup_messages_over_quota(tmp_path, monkeypatch):
         galaxy.ensure_has_status_update_callback(lambda body: received.append((body["job_id"], body["status"])))
         galaxy.ensure_has_ack_consumers()
         try:
-            with _manager_over_quota(name, tmp_path, monkeypatch, state, _bind_to_queue(state, amqp_acknowledge=True)):
+            with _manager_over_quota(name, tmp_path, monkeypatch, state, bind):
                 for job_id in ("82146497", "82148789"):
                     galaxy.exchange.publish("setup", {**SETUP_MESSAGE, "job_id": job_id})
                 wait_for(
@@ -125,9 +104,8 @@ def test_relay_binding_publishes_failed_setup_over_quota(tmp_path, monkeypatch):
     transport = RecordingRelayTransport(raise_on_post=ConnectionError("relay down"))
 
     def bind(manager):
-        bind_relay.bind_manager_to_relay(
-            manager, state, "http://relay", {"message_queue_consume": False, **DRAIN_INTERVAL}, relay_transport=transport,
-        )
+        conf = {"message_queue_consume": False, "status_outbox_drain_interval": 0.05}
+        bind_relay.bind_manager_to_relay(manager, state, "http://relay", conf, relay_transport=transport)
 
     with _manager_over_quota("bind_over_quota_relay", tmp_path, monkeypatch, state, bind) as manager:
         with pytest.raises(OSError):

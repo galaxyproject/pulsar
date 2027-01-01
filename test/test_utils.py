@@ -212,15 +212,19 @@ class TestDependencyManager:
         return []
 
 
+def quota_exceeded(path=None):
+    return OSError(errno.EDQUOT, os.strerror(errno.EDQUOT), path)
+
+
 class _FullFile(io.StringIO):
     """A file that was created, but that no data fits in."""
 
     def write(self, data):
-        raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT))
+        raise quota_exceeded()
 
 
 class FullDisk:
-    """Makes writing files below ``directory`` fail as it does over quota, until ``free()``.
+    """Makes writing files below ``directory`` fail as it does over quota, while ``full`` is set.
 
     With ``limit="files"`` no file can be created, as over a file-count quota. With
     ``limit="blocks"`` files are created but stay empty, as over a size quota.
@@ -233,14 +237,11 @@ class FullDisk:
         self.full = True
         monkeypatch.setattr(builtins, "open", self._open_unless_full)
 
-    def free(self):
-        self.full = False
-
     def _open_unless_full(self, file, mode="r", *args, **kwds):
         if not self.full or not set(mode) & set("wax+") or not os.path.abspath(str(file)).startswith(self._directory):
             return self._open(file, mode, *args, **kwds)
         if self._limit == "files":
-            raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT), str(file))
+            raise quota_exceeded(str(file))
         self._open(file, mode, *args, **kwds).close()
         return _FullFile()
 

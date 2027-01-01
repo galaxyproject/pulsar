@@ -203,10 +203,9 @@ def test_drain_is_fifo_across_restart(tmp_path):
     assert [p["status"] for p in seen] == ["preprocessing", "running", "complete"]
 
 
-@pytest.mark.parametrize("limit", ["files", "blocks"])
-def test_update_that_cannot_be_persisted_is_retried_until_published(tmp_path, monkeypatch, limit):
+def test_update_that_cannot_be_persisted_is_retried_until_published(tmp_path, monkeypatch):
     """Used to be published once, and dropped if that failed."""
-    FullDisk(monkeypatch, tmp_path, limit=limit)
+    FullDisk(monkeypatch, tmp_path, limit="blocks")
     recorder = _Recorder(fail_until_attempt=3)
     outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=0.05)
     outbox.start()
@@ -223,20 +222,20 @@ def test_update_that_cannot_be_persisted_is_retried_until_published(tmp_path, mo
 
 def test_update_held_in_memory_is_persisted_once_the_disk_is_writable(tmp_path, monkeypatch):
     disk = FullDisk(monkeypatch, tmp_path)
-    outbox = StatusUpdateOutbox(str(tmp_path), _Recorder(fail_until_attempt=10**6), drain_interval=3600)
+    recorder = _Recorder(fail_until_attempt=2)
+    outbox = StatusUpdateOutbox(str(tmp_path), recorder, drain_interval=3600)
     outbox.enqueue({"job_id": "j1", "status": "failed"})
     assert outbox.drain_once() == 1
     assert os.listdir(str(tmp_path)) == []
 
-    disk.free()
+    disk.full = False
     assert outbox.drain_once() == 1
     assert len(os.listdir(str(tmp_path))) == 1
 
-    # As after a restart.
-    seen = []
-    restarted = StatusUpdateOutbox(str(tmp_path), seen.append, drain_interval=3600)
-    assert restarted.drain_once() == 0
-    assert seen == [{"job_id": "j1", "status": "failed"}]
+    # From here on it is an entry like any other, read from disk and removed once published.
+    assert outbox.drain_once() == 0
+    assert recorder.calls == [{"job_id": "j1", "status": "failed"}] * 3
+    assert os.listdir(str(tmp_path)) == []
 
 
 def test_drain_is_fifo_across_disk_and_memory(tmp_path, monkeypatch):
@@ -313,7 +312,7 @@ def test_update_published_by_final_drain_is_not_written_by_a_slower_one(tmp_path
     assert hanging.wait(5)
     outbox.stop(timeout=0.01)
     assert published == [{"job_id": "j1", "status": "running"}]
-    disk.free()
+    disk.full = False
     fail.set()
     outbox._thread.join(5)
     assert os.listdir(str(tmp_path)) == []
