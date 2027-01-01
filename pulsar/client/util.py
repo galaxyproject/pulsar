@@ -10,11 +10,12 @@ from base64 import (
     b64decode as _b64decode,
     b64encode as _b64encode,
 )
-from enum import Enum
-from errno import (
-    EEXIST,
-    ENOENT,
+from contextlib import (
+    contextmanager,
+    suppress,
 )
+from enum import Enum
+from errno import EEXIST
 from functools import wraps
 from os import (
     curdir,
@@ -32,6 +33,10 @@ from os.path import (
 from threading import (
     Event,
     Lock,
+)
+from typing import (
+    Dict,
+    Tuple,
 )
 from weakref import WeakValueDictionary
 
@@ -324,9 +329,36 @@ class ClientJsonEncoder(json.JSONEncoder):
         return json.JSONEncoder.default(self, obj)
 
 
+@contextmanager
+def removed_if_unwritable(path):
+    """Remove ``path`` if the block writing it fails.
+
+    Over a size quota a file is created but stays empty, and would pass for a complete one.
+    """
+    try:
+        yield
+    except OSError:
+        with suppress(OSError):
+            unlink(path)
+        raise
+
+
+@contextmanager
+def _missing_file_as_key_error(key):
+    try:
+        yield
+    except FileNotFoundError:
+        raise KeyError(key)
+
+
 class MessageQueueUUIDStore:
     """Persistent dict-like object for persisting message queue UUIDs that are
     awaiting acknowledgement or that have been operated on.
+
+    A UUID that cannot be written, say because the disk is full, is held in memory
+    instead, so that messages keep flowing. Until ``persist_held()`` or storing another
+    UUID manages to write it, other processes sharing the directory do not see it, and
+    it is lost if this process exits.
     """
 
     def __init__(self, persistence_directory, subdirs=None):
@@ -338,53 +370,89 @@ class MessageQueueUUIDStore:
         except OSError as exc:
             if exc.errno != EEXIST:
                 raise
+        # JSON value and time by UUID. Changed only under the lock. A UUID leaves it only
+        # once its file is written, so reading it before the directory needs no lock.
+        self.__held: Dict[str, Tuple[str, float]] = {}
+        self.__held_lock = Lock()
 
     def __path(self, item):
         return join(self.__store, item)
 
     def __contains__(self, item):
-        return exists(self.__path(item))
+        return item in self.__held or exists(self.__path(item))
 
     def __setitem__(self, key, value):
-        with open(self.__path(key), "w") as f:
-            f.write(json.dumps(value))
+        contents = json.dumps(value)
+        try:
+            self.__write(key, contents)
+        except OSError:
+            log.exception("Failed to write UUID %s to %s, holding it in memory", key, self.__store)
+            with self.__held_lock:
+                self.__held[key] = (contents, time.time())
+        else:
+            self.persist_held()
+
+    def __write(self, key, contents):
+        path = self.__path(key)
+        with removed_if_unwritable(path), open(path, "w") as f:
+            f.write(contents)
+
+    def persist_held(self):
+        """Write the UUIDs held in memory to disk, as far as that is possible again."""
+        if not self.__held:
+            return
+        with self.__held_lock:
+            for key, (contents, _) in list(self.__held.items()):
+                try:
+                    self.__write(key, contents)
+                except OSError as exc:
+                    log.warning("Still holding %d UUIDs in memory that cannot be written to %s: %s",
+                                len(self.__held), self.__store, exc)
+                    return
+                del self.__held[key]
+
+    def discard_held(self, key):
+        """Forget ``key`` if it is held in memory, leaving one on disk alone."""
+        with self.__held_lock:
+            self.__held.pop(key, None)
 
     def __getitem__(self, key):
-        try:
-            with open(self.__path(key)) as f:
-                return json.loads(f.read())
-        except FileNotFoundError:
-            raise KeyError(key)
+        held = self.__held.get(key)
+        if held is not None:
+            return json.loads(held[0])
+        with _missing_file_as_key_error(key), open(self.__path(key)) as f:
+            return json.loads(f.read())
 
     def __delitem__(self, key):
-        try:
+        with self.__held_lock:
+            if self.__held.pop(key, None) is not None:
+                return
+        with _missing_file_as_key_error(key):
             unlink(self.__path(key))
-        except OSError as exc:
-            if exc.errno == ENOENT:
-                raise KeyError(key)
-            raise
 
     def __iter__(self):
-        return iter(listdir(self.__store))
+        with self.__held_lock:
+            held = list(self.__held)
+        return iter(dict.fromkeys(held + listdir(self.__store)))
 
     def keys(self):
         return iter(self)
 
     def get_time(self, key):
-        try:
+        held = self.__held.get(key)
+        if held is not None:
+            return held[1]
+        with _missing_file_as_key_error(key):
             return os.stat(self.__path(key)).st_mtime
-        except OSError as exc:
-            if exc.errno == ENOENT:
-                raise KeyError(key)
-            raise
 
     def set_time(self, key):
-        try:
+        with self.__held_lock:
+            held = self.__held.get(key)
+            if held is not None:
+                self.__held[key] = (held[0], time.time())
+                return
+        with _missing_file_as_key_error(key):
             os.utime(self.__path(key), None)
-        except OSError as exc:
-            if exc.errno == ENOENT:
-                raise KeyError(key)
-            raise
 
 
 class ExternalId:

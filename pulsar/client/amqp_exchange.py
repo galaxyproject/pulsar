@@ -315,6 +315,7 @@ class PulsarExchange:
         key = self.__queue_name(name)
         publish_log_prefix = self.__publish_log_prefex(transaction_uuid)
         log.debug("%sBegin publishing to key %s", publish_log_prefix, key)
+        ack_uuid = None
         if (self.acks_enabled and not name.endswith(ACK_QUEUE_SUFFIX) and
                 ACK_FORCE_NOACK_KEY not in payload):
             # Publishing a message on a normal queue and it's not a republish
@@ -326,6 +327,16 @@ class PulsarExchange:
             payload[ACK_SUBMIT_QUEUE_KEY] = name
             self.publish_uuid_store[ack_uuid] = payload
             log.debug('Requesting acknowledgement of UUID %s on queue %s', ack_uuid, ack_queue)
+        try:
+            self.__publish(key, payload, publish_log_prefix)
+        except Exception:
+            if ack_uuid is not None:
+                # The caller knows that this failed, and the status outbox publishes the payload
+                # again with a new UUID. Each attempt would otherwise add a copy in memory.
+                self.publish_uuid_store.discard_held(ack_uuid)
+            raise
+
+    def __publish(self, key, payload, publish_log_prefix):
         with self.connection(self.__url) as connection, producers[connection].acquire(block=True) as producer:
             log.debug("%sHave producer for publishing to key %s", publish_log_prefix, key)
             publish_kwds = self.__prepare_publish_kwds(publish_log_prefix)
@@ -361,6 +372,7 @@ class PulsarExchange:
         here. A UUID that is gone has been acknowledged and is skipped.
         """
         with self.publish_ack_lock:
+            self.publish_uuid_store.persist_held()
             for unack_uuid in self.publish_uuid_store:
                 try:
                     last_published = self.publish_uuid_store.get_time(unack_uuid)

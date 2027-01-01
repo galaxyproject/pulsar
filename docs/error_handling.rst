@@ -87,12 +87,20 @@ entries every few seconds:
 * on Pulsar startup the drain thread runs once before consumer threads
   start, so any backlog left by the previous process is delivered first.
 
+If an entry cannot be written, for example because the filesystem is full or
+over quota, the outbox holds it in memory. The drain thread retries it in the
+same order as the entries on disk, and writes it to disk if publishing fails
+and the disk is writable again. An entry held in memory is lost if Pulsar
+exits before then.
+
 What this gives you
 ~~~~~~~~~~~~~~~~~~~
 
 * A broker outage — even one that lasts for minutes or spans a Pulsar
   restart — does not lose a status update. The terminal state sits on
   disk until the broker is reachable again.
+* A full disk does not lose a status update either, as long as Pulsar keeps
+  running until the update is published or written.
 * The postprocess thread cannot be terminated by a publish failure.
 * If the broker eventually has to be replaced or wiped, you can simply
   delete the affected outbox directories *after* you accept that those
@@ -116,6 +124,10 @@ Monitoring
   the natural backpressure signal. Steady state should be 0 entries.
   Sustained growth means the broker (or Galaxy's consumer) is
   unreachable, not that Pulsar is broken.
+* The error ``Failed to persist status update to outbox`` means that the
+  disk is full or not writable. Free up space before restarting Pulsar: on
+  shutdown, ``it is lost when Pulsar exits`` names each job whose status was
+  neither published nor written.
 * The log line ``Outbox <dir> has N pending messages to retry`` fires on
   startup whenever the previous run left a backlog — alert on it if N
   is non-zero for more than a few drain intervals.
@@ -160,7 +172,10 @@ When Pulsar talks to RabbitMQ:
 * ``amqp_acknowledge: true`` (off by default) layers an additional
   publisher-confirms protocol on top, with its own UUID store under
   ``<persistence_directory>/amqp_ack-<manager>/``. This is independent of
-  the outbox; both can be enabled together for defense-in-depth.
+  the outbox; both can be enabled together for defense-in-depth. UUIDs that
+  cannot be written to the store, for example because the disk is full, are
+  held in memory until they can be (``Failed to write UUID``), so messages
+  are still sent, consumed and acknowledged.
 
 .. note::
 
@@ -452,6 +467,7 @@ Broker brief disconnect                            kombu/relay reconnect loop   
 Broker down for minutes                            outbox holds terminal status          outbox dir size > 0 until reconnect; warns on next drain
 RabbitMQ crash + restart (default, durable)        durable queues + delivery_mode=2      no Pulsar-side log; messages restored from broker disk
 RabbitMQ crash + restart (durability opted out)    outbox replays publisher side         in-flight inbound msgs are lost broker-side; outbound resume from outbox
+Persistence directory full or over quota           statuses and UUIDs held in memory     ``Failed to persist status update`` errors; lost if Pulsar exits before space is freed
 Pulsar SIGKILL during preprocessing                ``-preprocessing-jobs/`` recovery     ``Failed to find launch parameters`` warning if missing
 Pulsar SIGKILL during running (DRM)                ``-active-jobs/`` recovery            re-attach via runner; no status change visible to Galaxy
 Pulsar SIGKILL during running (queued_python)      job dies, ``lost`` reported           one ``lost`` status update; admin should know this runner

@@ -6,6 +6,7 @@ import os
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -16,6 +17,7 @@ from pulsar.client import (
 from pulsar.client.manager import MessageQueueClientManager
 from pulsar.client.util import MessageQueueUUIDStore
 from .test_utils import (
+    FullDisk,
     skip_unless_module,
 )
 
@@ -455,6 +457,14 @@ def drain(exchange, connection, name):
     return payloads
 
 
+@contextmanager
+def shut_down_afterwards(client_manager):
+    try:
+        yield
+    finally:
+        client_manager.shutdown(ensure_cleanup=True)
+
+
 def pulsar_and_galaxy(tmp_path, manager_name):
     """A Pulsar server exchange and the Galaxy client manager consuming its status updates."""
     pulsar_exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, manager_name, republish_time=0)
@@ -490,7 +500,7 @@ def test_status_update_failing_in_galaxy_is_published_again(tmp_path):
         drain(pulsar_exchange, connection, "status_update")
         drain(pulsar_exchange, connection, "status_update_ack")
         client_manager.ensure_has_status_update_callback(galaxy_callback)
-        try:
+        with shut_down_afterwards(client_manager):
             pulsar_exchange.publish("status_update", {"job_id": "1", "status": "complete"})
             (status_uuid,) = list(pulsar_exchange.publish_uuid_store)
             wait_for(lambda: len(attempts) == 1)
@@ -511,8 +521,6 @@ def test_status_update_failing_in_galaxy_is_published_again(tmp_path):
             wait_for(lambda: acknowledgements.extend(drain(pulsar_exchange, connection, "status_update_ack")) or len(acknowledgements) == 2)
             assert acknowledgements[1] == {amqp_exchange.ACK_UUID_RESPONSE_KEY: status_uuid}
             assert attempts == ["complete", "complete"]
-        finally:
-            client_manager.shutdown(ensure_cleanup=True)
 
 
 @skip_unless_module("kombu")
@@ -533,13 +541,11 @@ def test_status_update_failing_in_galaxy_without_acknowledgements_keeps_consumer
     with pulsar_exchange.connection(pulsar_exchange.url) as connection:
         drain(pulsar_exchange, connection, "status_update")
         client_manager.ensure_has_status_update_callback(galaxy_callback)
-        try:
+        with shut_down_afterwards(client_manager):
             pulsar_exchange.publish("status_update", {"job_id": "1", "status": "complete"})
             pulsar_exchange.publish("status_update", {"job_id": "2", "status": "complete"})
             wait_for(lambda: attempts == ["1", "2"])
             assert client_manager.callback_thread.is_alive()
-        finally:
-            client_manager.shutdown(ensure_cleanup=True)
 
 
 @skip_unless_module("kombu")
@@ -566,6 +572,46 @@ def test_status_update_reaching_shut_down_client_manager_is_not_acknowledged(tmp
         assert drain(pulsar_exchange, connection, "status_update_ack") == []
         # Requeued for the next consumer.
         assert [payload["job_id"] for payload in drain(pulsar_exchange, connection, "status_update")] == ["1"]
+
+
+@skip_unless_module("kombu")
+def test_publish_survives_unwritable_publish_store(tmp_path, monkeypatch):
+    """An over quota publish store used to keep the message from being sent at all.
+    It must be sent, and published again like any other that is not acknowledged.
+    """
+    exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, "publish_store_full", republish_time=0)
+    exchange.publish_uuid_store = MessageQueueUUIDStore(str(tmp_path))
+    disk = FullDisk(monkeypatch, tmp_path)
+    with exchange.connection(exchange.url) as connection:
+        drain(exchange, connection, "status_update")
+        exchange.publish("status_update", {"job_id": "1", "status": "failed"})
+        exchange.republish_unacknowledged(set())
+        sent, sent_again = drain(exchange, connection, "status_update")
+        assert sent["status"] == "failed"
+        assert sent_again[amqp_exchange.ACK_UUID_KEY] == sent[amqp_exchange.ACK_UUID_KEY]
+
+        disk.full = False
+        exchange.republish_unacknowledged(set())
+        # Written by now, so that a restart publishes it again too.
+        assert list(MessageQueueUUIDStore(str(tmp_path))) == [sent[amqp_exchange.ACK_UUID_KEY]]
+
+
+@skip_unless_module("kombu")
+def test_failed_publish_is_not_held_in_memory(tmp_path, monkeypatch):
+    """The outbox publishes again what failed to publish, under a new UUID. Holding
+    the failed attempts too would grow memory with every retry of a broker outage.
+    """
+    exchange = amqp_exchange.PulsarExchange(TEST_CONNECTION, "publish_store_broker_down")
+    exchange.publish_uuid_store = MessageQueueUUIDStore(str(tmp_path))
+    FullDisk(monkeypatch, tmp_path)
+
+    def connection(*args, **kwds):
+        raise ConnectionRefusedError("broker down")
+
+    monkeypatch.setattr(exchange, "connection", connection)
+    with pytest.raises(ConnectionRefusedError):
+        exchange.publish("status_update", {"job_id": "1", "status": "failed"})
+    assert list(exchange.publish_uuid_store) == []
 
 
 __all__ = ["test_amqp"]

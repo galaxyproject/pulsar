@@ -1,6 +1,9 @@
 """Utilities allowing for high-level testing throughout Pulsar."""
 
+import builtins
 import configparser
+import errno
+import io
 import os
 import socket
 import subprocess
@@ -207,6 +210,40 @@ class TestDependencyManager:
 
     def dependency_shell_commands(self, requirements, **kwds):
         return []
+
+
+def quota_exceeded(path=None):
+    return OSError(errno.EDQUOT, os.strerror(errno.EDQUOT), path)
+
+
+class _FullFile(io.StringIO):
+    """A file that was created, but that no data fits in."""
+
+    def write(self, data):
+        raise quota_exceeded()
+
+
+class FullDisk:
+    """Makes writing files below ``directory`` fail as it does over quota, while ``full`` is set.
+
+    With ``limit="files"`` no file can be created, as over a file-count quota. With
+    ``limit="blocks"`` files are created but stay empty, as over a size quota.
+    """
+
+    def __init__(self, monkeypatch, directory, limit="files"):
+        self._directory = os.path.abspath(str(directory)) + os.sep
+        self._limit = limit
+        self._open = builtins.open
+        self.full = True
+        monkeypatch.setattr(builtins, "open", self._open_unless_full)
+
+    def _open_unless_full(self, file, mode="r", *args, **kwds):
+        if not self.full or not set(mode) & set("wax+") or not os.path.abspath(str(file)).startswith(self._directory):
+            return self._open(file, mode, *args, **kwds)
+        if self._limit == "files":
+            raise quota_exceeded(str(file))
+        self._open(file, mode, *args, **kwds).close()
+        return _FullFile()
 
 
 class RecordingRelayTransport:
